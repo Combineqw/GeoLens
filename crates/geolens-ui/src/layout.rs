@@ -66,19 +66,20 @@ impl Breakpoint {
         }
     }
 
-    /// 顶栏高度：窄屏收窄一点，把高度让给画板与卡片。
+    /// 顶栏高度：宽屏单行保持原来的 46dp；窄屏两行（品牌 / 工具、学科切换）。
     pub fn header_height(self) -> f32 {
         match self {
             Self::Wide => 46.0,
-            Self::Compact => 40.0,
+            Self::Compact => 72.0,
         }
     }
 
     /// 卡片底部固定操作区的高度（求助 + 下一步，永远可见，不随内容滚走）。
     pub fn footer_height(self) -> f32 {
         match self {
-            Self::Wide => 108.0,
-            Self::Compact => 100.0,
+            // 悬浮工具条多了内边距与柔和外阴影，预留高度避免内容区被挤压。
+            Self::Wide => 124.0,
+            Self::Compact => 124.0,
         }
     }
 }

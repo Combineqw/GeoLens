@@ -8,8 +8,8 @@
 //! 语义色只表达四种意思：已知（湖蓝）、关注/目标（珊瑚）、辅助（琥珀）、达成（翡翠）。
 
 use egui::{
-    Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Stroke, Style, TextStyle, Theme as EguiTheme,
-    Visuals,
+    Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Stroke, Style, TextStyle,
+    Theme as EguiTheme, Visuals,
 };
 use geolens_core::Role;
 use std::collections::BTreeMap;
@@ -22,7 +22,7 @@ pub enum Mode {
     Night,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub mode: Mode,
     /// 画布底色。
@@ -54,38 +54,38 @@ pub struct Palette {
 impl Palette {
     pub const SOFT: Palette = Palette {
         mode: Mode::Soft,
-        canvas: Color32::from_rgb(0xF8, 0xFA, 0xFC),
-        grid_dot: Color32::from_rgb(0xE5, 0xE9, 0xF0),
-        card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        hairline: Color32::from_rgb(0xE2, 0xE8, 0xF0),
-        text: Color32::from_rgb(0x1E, 0x2A, 0x38),
-        text_dim: Color32::from_rgb(0x64, 0x74, 0x8B),
-        given: Color32::from_rgb(0x2B, 0x6C, 0xB0),
-        focus: Color32::from_rgb(0xD6, 0x5A, 0x4F),
-        aux: Color32::from_rgb(0xD9, 0x77, 0x06),
-        success: Color32::from_rgb(0x0F, 0x9D, 0x76),
-        amber: Color32::from_rgb(0xB4, 0x53, 0x09),
-        chip_fill: Color32::from_rgb(0xF3, 0xF6, 0xFA),
-        chip_border: Color32::from_rgb(0xE2, 0xE8, 0xF0),
-        chip_lifted: Color32::from_rgb(0xE8, 0xF0, 0xFA),
+        canvas: Color32::from_rgb(0xF6, 0xF2, 0xE9),
+        grid_dot: Color32::from_rgb(0xE2, 0xDA, 0xCB),
+        card: Color32::from_rgb(0xFB, 0xF9, 0xF4),
+        hairline: Color32::from_rgb(0xE4, 0xDD, 0xD0),
+        text: Color32::from_rgb(0x2D, 0x2A, 0x24),
+        text_dim: Color32::from_rgb(0x76, 0x70, 0x66),
+        given: Color32::from_rgb(0x2B, 0x5B, 0x84),
+        focus: Color32::from_rgb(0xC8, 0x5A, 0x48),
+        aux: Color32::from_rgb(0xC9, 0x7A, 0x16),
+        success: Color32::from_rgb(0x2F, 0x6F, 0x4E),
+        amber: Color32::from_rgb(0xB0, 0x65, 0x18),
+        chip_fill: Color32::from_rgb(0xEB, 0xE6, 0xDB),
+        chip_border: Color32::from_rgb(0xE4, 0xDD, 0xD0),
+        chip_lifted: Color32::from_rgb(0xE4, 0xDC, 0xCE),
     };
 
     pub const NIGHT: Palette = Palette {
         mode: Mode::Night,
-        canvas: Color32::from_rgb(0x11, 0x17, 0x1F),
-        grid_dot: Color32::from_rgb(0x22, 0x2A, 0x35),
-        card: Color32::from_rgb(0x1A, 0x21, 0x2B),
-        hairline: Color32::from_rgb(0x2C, 0x35, 0x44),
-        text: Color32::from_rgb(0xE6, 0xED, 0xF5),
-        text_dim: Color32::from_rgb(0x93, 0xA1, 0xB4),
-        given: Color32::from_rgb(0x8C, 0xBC, 0xEC),
-        focus: Color32::from_rgb(0xE8, 0x90, 0x7F),
+        canvas: Color32::from_rgb(0x09, 0x0C, 0x14),
+        grid_dot: Color32::from_rgb(0x1B, 0x22, 0x2E),
+        card: Color32::from_rgb(0x11, 0x16, 0x22),
+        hairline: Color32::from_rgb(0x2A, 0x32, 0x40),
+        text: Color32::from_rgb(0xEE, 0xE9, 0xDF),
+        text_dim: Color32::from_rgb(0xA4, 0x9E, 0x91),
+        given: Color32::from_rgb(0x7F, 0xAE, 0xD8),
+        focus: Color32::from_rgb(0xE0, 0x83, 0x70),
         aux: Color32::from_rgb(0xE0, 0xA8, 0x54),
-        success: Color32::from_rgb(0x4F, 0xC3, 0xA1),
+        success: Color32::from_rgb(0x63, 0xC3, 0x93),
         amber: Color32::from_rgb(0xE0, 0xA8, 0x54),
-        chip_fill: Color32::from_rgb(0x21, 0x2A, 0x36),
-        chip_border: Color32::from_rgb(0x2F, 0x3A, 0x4A),
-        chip_lifted: Color32::from_rgb(0x27, 0x33, 0x42),
+        chip_fill: Color32::from_rgb(0x19, 0x20, 0x2B),
+        chip_border: Color32::from_rgb(0x30, 0x38, 0x47),
+        chip_lifted: Color32::from_rgb(0x22, 0x2B, 0x38),
     };
 
     pub fn of(mode: Mode) -> &'static Palette {
@@ -97,6 +97,35 @@ impl Palette {
 
     pub fn is_dark(&self) -> bool {
         self.mode == Mode::Night
+    }
+
+    /// 两套纸感/暗室色板之间插值，供 300ms 全局过渡使用。
+    fn lerp(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: Color32, b: Color32| {
+            Color32::from_rgb(
+                (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
+                (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8,
+                (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
+            )
+        };
+        Self {
+            mode: other.mode,
+            canvas: mix(self.canvas, other.canvas),
+            grid_dot: mix(self.grid_dot, other.grid_dot),
+            card: mix(self.card, other.card),
+            hairline: mix(self.hairline, other.hairline),
+            text: mix(self.text, other.text),
+            text_dim: mix(self.text_dim, other.text_dim),
+            given: mix(self.given, other.given),
+            focus: mix(self.focus, other.focus),
+            aux: mix(self.aux, other.aux),
+            success: mix(self.success, other.success),
+            amber: mix(self.amber, other.amber),
+            chip_fill: mix(self.chip_fill, other.chip_fill),
+            chip_border: mix(self.chip_border, other.chip_border),
+            chip_lifted: mix(self.chip_lifted, other.chip_lifted),
+        }
     }
 
     /// 几何语义色。
@@ -113,49 +142,100 @@ impl Palette {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
+    /// 目标模式，顶栏开关显示这一项。
     pub mode: Mode,
+    from: Palette,
+    progress: f32,
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        Self { mode: Mode::Soft }
+        Self {
+            mode: Mode::Soft,
+            from: Palette::SOFT,
+            progress: 1.0,
+        }
     }
 }
 
 impl Theme {
     pub const fn soft() -> Self {
-        Self { mode: Mode::Soft }
+        Self {
+            mode: Mode::Soft,
+            from: Palette::SOFT,
+            progress: 1.0,
+        }
     }
 
     pub fn palette(&self) -> &'static Palette {
         Palette::of(self.mode)
     }
 
+    fn current(&self) -> Palette {
+        if self.progress >= 1.0 {
+            return *self.palette();
+        }
+        let t = crate::anim::smoothstep(self.progress);
+        self.from.lerp(*self.palette(), t)
+    }
+
+    /// 推进 300ms 过渡；返回这一帧实际使用的色板和是否仍在过渡。
+    pub fn render_palette(&mut self, dt: f32) -> (Palette, bool) {
+        if self.progress >= 1.0 {
+            return (*self.palette(), false);
+        }
+        self.progress = (self.progress + dt.max(0.0) / 0.30).min(1.0);
+        let active = self.progress < 1.0;
+        (self.current(), active)
+    }
+
     pub fn toggle(&mut self) {
+        self.from = self.current();
         self.mode = match self.mode {
             Mode::Soft => Mode::Night,
             Mode::Night => Mode::Soft,
         };
+        self.progress = 0.0;
     }
 
     /// 每帧调用一次即可：egui 的样式是“提交式”的，改写代价很低。
     pub fn apply(&self, ctx: &egui::Context) {
-        let p = self.palette();
+        self.apply_to(ctx, self.palette());
+    }
+
+    /// 用当前插值色板提交样式，保证文字、卡片与背景一起过渡。
+    pub fn apply_to(&self, ctx: &egui::Context, p: &Palette) {
         let dark = p.is_dark();
         // 0.37 起样式按主题分别保存：先切主题，再写该主题的样式，
         // 这样系统切换深色 / 浅色时不会把我们的定制样式冲掉。
-        let target = if dark { EguiTheme::Dark } else { EguiTheme::Light };
+        let target = if dark {
+            EguiTheme::Dark
+        } else {
+            EguiTheme::Light
+        };
         ctx.set_theme(target);
 
         let mut style: Style = (*ctx.style_of(target)).clone();
         style.visuals = visuals(p);
 
         let mut text_styles = BTreeMap::new();
-        text_styles.insert(TextStyle::Heading, FontId::new(21.0, FontFamily::Proportional));
+        text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(21.0, FontFamily::Proportional),
+        );
         text_styles.insert(TextStyle::Body, FontId::new(16.0, FontFamily::Proportional));
-        text_styles.insert(TextStyle::Button, FontId::new(15.0, FontFamily::Proportional));
-        text_styles.insert(TextStyle::Small, FontId::new(13.0, FontFamily::Proportional));
-        text_styles.insert(TextStyle::Monospace, FontId::new(14.0, FontFamily::Monospace));
+        text_styles.insert(
+            TextStyle::Button,
+            FontId::new(15.0, FontFamily::Proportional),
+        );
+        text_styles.insert(
+            TextStyle::Small,
+            FontId::new(13.0, FontFamily::Proportional),
+        );
+        text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(14.0, FontFamily::Monospace),
+        );
         style.text_styles = text_styles;
 
         // 充裕留白：按钮间距、内边距都比默认大一圈。
@@ -167,7 +247,7 @@ impl Theme {
         ctx.set_style_of(target, style);
     }
 
-    /// 卡片：纯白（或深灰蓝）、16px 大圆角、1px 极细边框。
+    /// 卡片：米白纸面或暗室深墨蓝、16px 大圆角、1px 极细边框。
     pub fn card(&self) -> Frame {
         let p = self.palette();
         Frame::new()
@@ -185,6 +265,37 @@ impl Theme {
             .stroke(Stroke::new(1.0, p.hairline))
             .corner_radius(CornerRadius::same(16))
             .inner_margin(Margin::same(0))
+    }
+
+    /// 悬浮工具条的极淡外阴影：只用 egui 的轻量阴影，不做高斯模糊或渐变叠层。
+    pub fn floating_shadow(&self) -> egui::Shadow {
+        let alpha = if self.palette().is_dark() { 44 } else { 16 };
+        egui::Shadow {
+            offset: [0, 5],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(alpha),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 暗室过渡持续三百毫秒后停止() {
+        let mut theme = Theme::default();
+        theme.toggle();
+        let (_, active) = theme.render_palette(0.10);
+        assert!(active);
+        let (mut pal, active) = theme.render_palette(0.10);
+        assert!(active);
+        for _ in 0..4 {
+            (pal, _) = theme.render_palette(0.10);
+        }
+        assert_eq!(pal.mode, Mode::Night);
+        assert!(!theme.render_palette(0.10).1);
     }
 }
 

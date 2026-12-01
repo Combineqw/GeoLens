@@ -1,0 +1,1332 @@
+//! 化学魔药台：JSON 试剂库 + 多相流体 + WGSL HDR 画布 + 矢量实验效果。
+//!
+//! 所有按钮只向 `AppCommand` 队列写入意图；真实状态变化集中在
+//! [`ChemistryEngine::handle_command`]，因此后续 MCP 与人工点击完全同路。
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+use egui::{
+    Color32, CornerRadius, Painter, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+};
+use serde::Deserialize;
+
+use super::{ActionSpec, EngineCtx, EngineOutcome, EngineSnapshot, LabEngine, Readout, Subject};
+use crate::app_bus::{
+    AiReactionSpec, AppCommand, ChemistryCommand, ChemistrySnapshot, ReactionRecord, ThoughtPrompt,
+};
+use crate::fluid_sim::{FluidEnv, FluidPhase, FluidSim, DEFAULT_PARTICLES, LOW_PARTICLES, MAX_PARTICLES};
+use crate::gpu_lab_renderer::{GpuLabCallback, LabRenderData, LabUniforms, ParticleGpu};
+use crate::widgets;
+
+pub fn build(data_dir: Option<std::path::PathBuf>) -> ChemistryEngine {
+    ChemistryEngine::new(data_dir)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Reagent {
+    id: String,
+    name: String,
+    category: String,
+    color: String,
+    phase: String,
+    density: f32,
+    emission: f32,
+    uv_color: String,
+    system_hint: String,
+    wonder_prompt: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ReactionDef {
+    id: String,
+    name: String,
+    ingredients: Vec<String>,
+    effect: String,
+    prompt: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SmokeParticle {
+    pos: [f32; 2],
+    vel: [f32; 2],
+    age: f32,
+    life: f32,
+    color: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GardenTree {
+    origin: [f32; 2],
+    color: [f32; 4],
+    seed: f32,
+    growth: f32,
+}
+
+#[derive(Clone, Debug)]
+struct HoldState {
+    reagent: String,
+    started: f64,
+    last_emit: f64,
+}
+
+pub struct ChemistryEngine {
+    fluid: FluidSim,
+    reagents: Vec<Reagent>,
+    reactions: Vec<ReactionDef>,
+    quality: usize,
+    temperature_c: f32,
+    target_temperature: f32,
+    ph: f32,
+    heating: bool,
+    ice_bath: bool,
+    stirring: bool,
+    ventilation: bool,
+    uv_on: bool,
+    uv_pos: [f32; 2],
+    uv_drag: bool,
+    tilt_degrees: f32,
+    concentrations: BTreeMap<String, f32>,
+    added: BTreeSet<String>,
+    triggered: BTreeSet<String>,
+    effects: BTreeMap<String, f64>,
+    recent: VecDeque<ReactionRecord>,
+    prompt: Option<ThoughtPrompt>,
+    time: f64,
+    sequence: u64,
+    smoke: Vec<SmokeParticle>,
+    trees: Vec<GardenTree>,
+    hidden_unlocked: bool,
+    hidden_at: Option<f64>,
+    purity: f32,
+    safety_badge: Option<String>,
+    pending_commands: Vec<AppCommand>,
+    hold: Option<HoldState>,
+    spawn_accumulator: f32,
+    shake_until: f64,
+    chameleon_at: Option<f64>,
+}
+
+impl ChemistryEngine {
+    pub fn new(_data_dir: Option<std::path::PathBuf>) -> Self {
+        let reagents = load_reagents();
+        let reactions = load_reactions();
+        let quality = std::env::var("GEOLENS_QUALITY")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_PARTICLES)
+            .clamp(LOW_PARTICLES, MAX_PARTICLES);
+        Self {
+            fluid: FluidSim::new(quality),
+            reagents,
+            reactions,
+            quality,
+            temperature_c: 22.0,
+            target_temperature: 22.0,
+            ph: 7.0,
+            heating: false,
+            ice_bath: false,
+            stirring: false,
+            ventilation: false,
+            uv_on: false,
+            uv_pos: [0.86, 0.22],
+            uv_drag: false,
+            tilt_degrees: 0.0,
+            concentrations: BTreeMap::new(),
+            added: BTreeSet::new(),
+            triggered: BTreeSet::new(),
+            effects: BTreeMap::new(),
+            recent: VecDeque::new(),
+            prompt: None,
+            time: 0.0,
+            sequence: 0,
+            smoke: Vec::new(),
+            trees: Vec::new(),
+            hidden_unlocked: false,
+            hidden_at: None,
+            purity: 0.0,
+            safety_badge: None,
+            pending_commands: Vec::new(),
+            hold: None,
+            spawn_accumulator: 0.0,
+            shake_until: 0.0,
+            chameleon_at: None,
+        }
+    }
+
+    fn reagent(&self, id: &str) -> Option<Reagent> {
+        self.reagents.iter().find(|r| r.id == id).cloned()
+    }
+
+    fn push_command(&mut self, command: ChemistryCommand) {
+        self.pending_commands.push(AppCommand::Chemistry(command));
+    }
+
+    fn handle_chemistry(&mut self, command: ChemistryCommand) -> bool {
+        match command {
+            ChemistryCommand::Pour { reagent, amount } => self.pour(&reagent, amount),
+            ChemistryCommand::SetTemperature(target) => {
+                self.target_temperature = target.clamp(-5.0, 120.0);
+                self.heating = self.target_temperature > self.temperature_c + 1.0;
+                self.ice_bath = self.target_temperature < self.temperature_c - 1.0;
+                true
+            }
+            ChemistryCommand::SetStirring(on) => {
+                self.stirring = on;
+                true
+            }
+            ChemistryCommand::SetVentilation(on) => {
+                self.ventilation = on;
+                if on {
+                    self.safety_badge = None;
+                }
+                true
+            }
+            ChemistryCommand::SetUv { x, y, on } => {
+                self.uv_pos = [x.clamp(0.04, 0.96), y.clamp(0.04, 0.96)];
+                self.uv_on = on;
+                true
+            }
+            ChemistryCommand::SetTilt(degrees) => {
+                self.tilt_degrees = degrees.clamp(-38.0, 38.0);
+                true
+            }
+            ChemistryCommand::Seed => self.seed(),
+            ChemistryCommand::Filter => {
+                let before = self.fluid.particles.len();
+                self.fluid.remove_phase(FluidPhase::Crystal);
+                before != self.fluid.particles.len()
+            }
+            ChemistryCommand::Clean => {
+                self.clean();
+                true
+            }
+            ChemistryCommand::Shake => {
+                self.fluid.shake(1.0);
+                self.shake_until = self.time + 1.1;
+                true
+            }
+            ChemistryCommand::SetQuality(quality) => {
+                self.quality = quality.clamp(LOW_PARTICLES, MAX_PARTICLES);
+                self.fluid.set_quality(self.quality);
+                true
+            }
+        }
+    }
+
+    fn pour(&mut self, reagent_id: &str, amount: f32) -> bool {
+        let Some(reagent) = self.reagent(reagent_id) else {
+            return false;
+        };
+        let amount = amount.clamp(0.05, 2.0);
+        let color = parse_hex(&reagent.color);
+        let uv_color = parse_hex(&reagent.uv_color);
+        let phase = parse_phase(&reagent.phase);
+        *self.concentrations.entry(reagent.id.clone()).or_insert(0.0) += amount * 0.1;
+        self.added.insert(reagent.id.clone());
+        let count = ((amount * 54.0) as usize).clamp(6, 90);
+        if phase == FluidPhase::Sodium {
+            self.fluid.pour(phase, reagent.density, color, reagent.emission, uv_color, 1);
+        } else {
+            self.fluid.pour(phase, reagent.density, color, reagent.emission, uv_color, count);
+        }
+
+        if reagent.id == "sodium_metal" {
+            self.ph = (self.ph + 1.8).min(14.0);
+        }
+        if reagent.id == "alkali" {
+            self.ph = (self.ph + 1.2).min(14.0);
+        }
+        if reagent.id == "ammonia" {
+            self.ph = (self.ph + 0.8).min(14.0);
+        }
+
+        self.prompt = Some(ThoughtPrompt {
+            title: reagent.name.clone(),
+            text: reagent.wonder_prompt.clone(),
+            system_hint: Some(reagent.system_hint.clone()),
+        });
+        self.check_reactions();
+        true
+    }
+
+    fn check_reactions(&mut self) {
+        let candidates: Vec<_> = self
+            .reactions
+            .iter()
+            .filter(|r| {
+                !self.triggered.contains(&r.id)
+                    && r.ingredients.iter().all(|id| self.added.contains(id))
+            })
+            .cloned()
+            .collect();
+        for reaction in candidates {
+            self.triggered.insert(reaction.id.clone());
+            self.trigger_reaction(&reaction);
+        }
+    }
+
+    fn trigger_reaction(&mut self, reaction: &ReactionDef) {
+        self.sequence += 1;
+        self.recent.push_back(ReactionRecord {
+            sequence: self.sequence,
+            id: reaction.id.clone(),
+            name: reaction.name.clone(),
+            prompt: reaction.prompt.clone(),
+            elapsed: 0.0,
+        });
+        if self.recent.len() > 12 {
+            self.recent.pop_front();
+        }
+        self.prompt = Some(ThoughtPrompt {
+            title: reaction.name.clone(),
+            text: reaction.prompt.clone(),
+            system_hint: None,
+        });
+        self.effects.insert(reaction.id.clone(), self.time + 30.0);
+
+        match reaction.effect.as_str() {
+            "luminol_glow" => {
+                for p in &mut self.fluid.particles {
+                    if p.phase == FluidPhase::Water {
+                        p.emission = (p.emission + 1.8).min(3.0);
+                        p.uv_color = [0.0, 0.9, 1.0, 0.9];
+                        p.color = [0.08, 0.72, 1.0, 0.92];
+                    }
+                }
+            }
+            "fluorescence_green" | "fluorescence_pink" | "fluorescence_blue" => {
+                let uv = match reaction.effect.as_str() {
+                    "fluorescence_pink" => [1.0, 0.08, 0.48, 1.0],
+                    "fluorescence_blue" => [0.30, 0.78, 1.0, 1.0],
+                    _ => [0.20, 1.0, 0.12, 1.0],
+                };
+                for p in self.fluid.particles.iter_mut().rev().take(90) {
+                    p.uv_color = uv;
+                }
+            }
+            "extraction" => {
+                for p in &mut self.fluid.particles {
+                    if p.phase == FluidPhase::Organic {
+                        p.color = [0.58, 0.08, 0.72, 0.92];
+                    }
+                }
+            }
+            "bz_oscillation" => {
+                self.effects.insert("bz".into(), self.time + 36.0);
+            }
+            "golden_rain" => {
+                self.fluid.pour(
+                    FluidPhase::Crystal,
+                    1.4,
+                    [1.0, 0.72, 0.08, 1.0],
+                    0.18,
+                    [0.0, 0.0, 0.0, 0.0],
+                    42,
+                );
+            }
+            "hot_ice" => {}
+            "garden_blue" | "garden_pink" | "garden_green" | "garden_amber" => {
+                let color = match reaction.effect.as_str() {
+                    "garden_pink" => [1.0, 0.42, 0.68, 1.0],
+                    "garden_green" => [0.28, 0.9, 0.56, 1.0],
+                    "garden_amber" => [0.96, 0.62, 0.18, 1.0],
+                    _ => [0.18, 0.55, 1.0, 1.0],
+                };
+                let origin = [0.34 + (self.trees.len() as f32 * 0.11) % 0.32, 0.84];
+                self.trees.push(GardenTree {
+                    origin,
+                    color,
+                    seed: self.trees.len() as f32 + 1.0,
+                    growth: 0.0,
+                });
+                self.fluid.pour(FluidPhase::Crystal, 1.3, color, 0.0, [0.0, 0.0, 0.0, 0.0], 12);
+            }
+            "chameleon" => {
+                self.chameleon_at = Some(self.time);
+                self.fluid.pour(
+                    FluidPhase::Water,
+                    1.0,
+                    [0.55, 0.05, 0.72, 0.9],
+                    0.0,
+                    [0.0, 0.0, 0.0, 0.0],
+                    36,
+                );
+            }
+            "copper_complex" => {
+                let ammonia = self.concentrations.get("ammonia").copied().unwrap_or(0.0);
+                let color = if ammonia > 0.35 {
+                    [0.06, 0.16, 0.72, 0.92]
+                } else {
+                    [0.32, 0.72, 0.92, 0.9]
+                };
+                for p in &mut self.fluid.particles {
+                    if p.phase == FluidPhase::Water {
+                        p.color = color;
+                    }
+                }
+            }
+            "blood_complex" => {
+                self.fluid.pour(
+                    FluidPhase::Water,
+                    1.0,
+                    [0.72, 0.02, 0.06, 0.9],
+                    0.04,
+                    [0.0, 0.0, 0.0, 0.0],
+                    48,
+                );
+            }
+            "foam_column" => {
+                self.fluid.trigger_bubbles(110, [1.0, 0.35, 0.62, 0.9]);
+                self.effects.insert("foam".into(), self.time + 7.0);
+            }
+            "sodium_dance" => {
+                self.fluid.pour(
+                    FluidPhase::Sodium,
+                    1.8,
+                    [0.82, 0.82, 0.76, 1.0],
+                    0.6,
+                    [1.0, 0.72, 0.08, 1.0],
+                    1,
+                );
+                self.fluid.pour(
+                    FluidPhase::Water,
+                    1.0,
+                    [0.82, 0.12, 0.55, 0.8],
+                    0.1,
+                    [0.0, 0.0, 0.0, 0.0],
+                    28,
+                );
+                self.temperature_c += 8.0;
+                self.effects.insert("sodium".into(), self.time + 7.0);
+            }
+            "copper_nitric" => {
+                for p in &mut self.fluid.particles {
+                    if p.phase == FluidPhase::Water {
+                        p.color = [0.05, 0.62, 0.38, 0.9];
+                    }
+                }
+                if !self.ventilation {
+                    self.safety_badge = Some("红棕 NO₂ 烟雾正在积聚，请打开通风橱".into());
+                }
+                self.effects.insert("no2".into(), self.time + 10.0);
+            }
+            "acid_splash" => {
+                self.temperature_c += 24.0;
+                self.fluid.shake(1.5);
+                self.safety_badge = Some("向浓硫酸中倒水会剧烈放热，请记住正确顺序".into());
+                self.effects.insert("splash".into(), self.time + 3.0);
+            }
+            "hidden_ending" => {
+                self.hidden_at = Some(self.time + 1.0);
+                self.fluid.pour(
+                    FluidPhase::Crystal,
+                    1.2,
+                    [0.05, 0.28, 1.0, 1.0],
+                    0.45,
+                    [0.05, 0.28, 1.0, 1.0],
+                    54,
+                );
+                self.purity = 96.0;
+            }
+            _ => {}
+        }
+    }
+
+    fn seed(&mut self) -> bool {
+        if !self.triggered.contains("hot_ice") {
+            self.prompt = Some(ThoughtPrompt {
+                title: "还差一颗晶种".into(),
+                text: "先加入过饱和醋酸钠，再投下晶种。".into(),
+                system_hint: None,
+            });
+            return true;
+        }
+        self.fluid
+            .trigger_crystallization([0.5, 0.72], [0.72, 0.92, 1.0, 0.96]);
+        self.temperature_c += 12.0;
+        self.effects.insert("freeze".into(), self.time + 4.0);
+        true
+    }
+
+    fn clean(&mut self) {
+        self.fluid.clear();
+        self.concentrations.clear();
+        self.added.clear();
+        self.triggered.clear();
+        self.effects.clear();
+        self.smoke.clear();
+        self.trees.clear();
+        self.temperature_c = 22.0;
+        self.target_temperature = 22.0;
+        self.ph = 7.0;
+        self.heating = false;
+        self.ice_bath = false;
+        self.stirring = false;
+        self.tilt_degrees = 0.0;
+        self.hidden_unlocked = false;
+        self.hidden_at = None;
+        self.purity = 0.0;
+        self.safety_badge = None;
+        self.chameleon_at = None;
+        self.prompt = Some(ThoughtPrompt {
+            title: "烧杯已洗净".into(),
+            text: "新的观察，从一杯清水开始。".into(),
+            system_hint: None,
+        });
+    }
+
+    fn inject_reaction(&mut self, spec: &AiReactionSpec) -> bool {
+        let color = parse_hex(&spec.color);
+        self.fluid.pour(
+            FluidPhase::Water,
+            1.0,
+            color,
+            spec.glow.clamp(0.0, 4.0),
+            [color[0], color[1], color[2], spec.glow.clamp(0.0, 1.0)],
+            48,
+        );
+        if spec.precipitate {
+            self.fluid.pour(
+                FluidPhase::Crystal,
+                1.3,
+                color,
+                spec.glow * 0.3,
+                [0.0, 0.0, 0.0, 0.0],
+                24,
+            );
+        }
+        let bubbles = (spec.bubble_rate.clamp(0.0, 5.0) * 18.0) as usize;
+        self.fluid.trigger_bubbles(bubbles, color);
+        self.temperature_c += spec.temperature_delta.clamp(-30.0, 60.0);
+        self.sequence += 1;
+        self.recent.push_back(ReactionRecord {
+            sequence: self.sequence,
+            id: "ai-custom".into(),
+            name: spec.name.clone(),
+            prompt: spec.prompt.clone(),
+            elapsed: 0.0,
+        });
+        self.prompt = Some(ThoughtPrompt {
+            title: spec.name.clone(),
+            text: spec.prompt.clone(),
+            system_hint: Some("MCP 注入的自定义反应".into()),
+        });
+        true
+    }
+
+    fn update_effects(&mut self, dt: f32) -> bool {
+        let mut active = false;
+        let now = self.time;
+
+        let temp_delta = self.target_temperature - self.temperature_c;
+        if temp_delta.abs() > 0.15 {
+            let rate = if temp_delta > 0.0 { 12.0 } else { 8.0 };
+            self.temperature_c += temp_delta.signum() * rate * dt;
+            if (self.target_temperature - self.temperature_c).abs() < 0.15 {
+                self.temperature_c = self.target_temperature;
+            }
+            active = true;
+        }
+
+        if let Some(end) = self.effects.get("bz").copied() {
+            if now < end {
+                active = true;
+                for p in &mut self.fluid.particles {
+                    if p.phase == FluidPhase::Water {
+                        let wave = (p.pos[0] * 8.0 + p.pos[1] * 5.0 - now as f32 * 2.2).sin();
+                        p.color = if wave > 0.45 {
+                            [0.10, 0.24, 0.72, 0.9]
+                        } else if wave < -0.45 {
+                            [0.62, 0.08, 0.34, 0.9]
+                        } else {
+                            [0.92, 0.52, 0.06, 0.9]
+                        };
+                    }
+                }
+            }
+        }
+
+        if let Some(start) = self.chameleon_at {
+            let age = (now - start) as f32;
+            if age < 12.0 {
+                active = true;
+                for p in &mut self.fluid.particles {
+                    if p.phase == FluidPhase::Water {
+                        let local = (age * 0.55 - p.pos[1] * 5.0 - p.pos[0] * 1.5).clamp(0.0, 3.0);
+                        p.color = if local < 1.0 {
+                            [0.55, 0.05, 0.72, 0.9]
+                        } else if local < 2.0 {
+                            [0.04, 0.42, 0.24, 0.9]
+                        } else if local < 2.8 {
+                            [0.52, 0.30, 0.06, 0.9]
+                        } else {
+                            [0.86, 0.90, 0.88, 0.82]
+                        };
+                    }
+                }
+            }
+        }
+
+        if let Some(end) = self.effects.get("luminol").copied() {
+            if now > end {
+                for p in &mut self.fluid.particles {
+                    p.emission *= (1.0 - dt * 0.7).max(0.0);
+                }
+                active |= self.fluid.particles.iter().any(|p| p.emission > 0.02);
+            } else {
+                active = true;
+            }
+        }
+
+        if self.effects.get("foam").copied().unwrap_or(0.0) > now {
+            active = true;
+            self.spawn_accumulator += dt;
+            while self.spawn_accumulator > 0.06 {
+                self.spawn_accumulator -= 0.06;
+                self.fluid.trigger_bubbles(2, [1.0, 0.30, 0.58, 0.9]);
+            }
+        }
+
+        if self.ice_bath && self.triggered.contains("golden_rain") {
+            active = true;
+            self.spawn_accumulator += dt;
+            while self.spawn_accumulator > 0.09 {
+                self.spawn_accumulator -= 0.09;
+                self.fluid.pour(
+                    FluidPhase::Crystal,
+                    1.4,
+                    [1.0, 0.72, 0.08, 1.0],
+                    0.22,
+                    [0.0, 0.0, 0.0, 0.0],
+                    1,
+                );
+            }
+        } else if self.heating && self.triggered.contains("golden_rain") {
+            self.fluid.remove_phase(FluidPhase::Crystal);
+        }
+
+        if self.effects.get("no2").copied().unwrap_or(0.0) > now {
+            active = true;
+            self.spawn_accumulator += dt;
+            while self.spawn_accumulator > 0.05 {
+                self.spawn_accumulator -= 0.05;
+                self.smoke.push(SmokeParticle {
+                    pos: [0.46 + pseudo(self.time as f32 * 3.1) * 0.08, 0.24],
+                    vel: [0.01 + pseudo(self.time as f32 * 7.7) * 0.02, -0.06],
+                    age: 0.0,
+                    life: 3.5,
+                    color: [0.42, 0.16, 0.06, 0.55],
+                });
+            }
+        }
+
+        for smoke in &mut self.smoke {
+            smoke.age += dt;
+            smoke.pos[0] += smoke.vel[0] * dt;
+            smoke.pos[1] += smoke.vel[1] * dt;
+            smoke.vel[1] -= dt * 0.004;
+        }
+        self.smoke.retain(|s| s.age < s.life);
+        active |= !self.smoke.is_empty();
+
+        for tree in &mut self.trees {
+            if tree.growth < 1.0 {
+                tree.growth = (tree.growth + dt * 0.22).min(1.0);
+                active = true;
+            }
+        }
+
+        if let Some(unlock_at) = self.hidden_at {
+            if now >= unlock_at && !self.hidden_unlocked {
+                self.hidden_unlocked = true;
+                self.purity = 99.1;
+                self.prompt = Some(ThoughtPrompt {
+                    title: "解锁隐藏结局：狱中化学家".into(),
+                    text: "喜提银手镯一对（严禁触碰现实受控化学品）".into(),
+                    system_hint: Some("纯游戏化抽象彩蛋".into()),
+                });
+            }
+            if now < unlock_at + 2.5 {
+                active = true;
+            }
+        }
+
+        for reaction in &mut self.recent {
+            reaction.elapsed += dt;
+        }
+        active
+    }
+
+    fn snapshot(&self) -> ChemistrySnapshot {
+        ChemistrySnapshot {
+            particle_count: self.fluid.particles.len(),
+            quality: self.quality,
+            temperature_c: self.temperature_c,
+            ph: self.ph,
+            concentrations: self.concentrations.clone(),
+            heating: self.heating,
+            ice_bath: self.ice_bath,
+            stirring: self.stirring,
+            ventilation: self.ventilation,
+            uv_on: self.uv_on,
+            uv_position: self.uv_pos,
+            tilt_degrees: self.tilt_degrees,
+            purity: self.purity,
+            hidden_unlocked: self.hidden_unlocked,
+            safety_badge: self.safety_badge.clone(),
+            instruments: BTreeMap::from([
+                ("heating".into(), self.heating),
+                ("ice_bath".into(), self.ice_bath),
+                ("stirring".into(), self.stirring),
+                ("ventilation".into(), self.ventilation),
+                ("uv".into(), self.uv_on),
+            ]),
+        }
+    }
+}
+
+impl LabEngine for ChemistryEngine {
+    fn subject(&self) -> Subject {
+        Subject::Chemistry
+    }
+
+    fn header_caption(&self) -> String {
+        "多相流体 · HDR 实验台".into()
+    }
+
+    fn update(&mut self, dt: f32) -> bool {
+        self.time += dt.max(0.0) as f64;
+        let tilt = self.tilt_degrees.to_radians();
+        let gravity = [tilt.sin() * 1.35, tilt.cos() * 1.35];
+        let fluid_active = self.fluid.step(
+            dt,
+            FluidEnv {
+                gravity,
+                stirring: self.stirring,
+                heating: if self.heating { 1.0 } else { 0.0 },
+                cooling: if self.ice_bath { 1.0 } else { 0.0 },
+                shaking: if self.time < self.shake_until { 1.0 } else { 0.0 },
+            },
+        );
+        let effects_active = self.update_effects(dt);
+        fluid_active || effects_active
+    }
+
+    fn render_board(&mut self, ui: &mut Ui, cx: &EngineCtx<'_>) {
+        let size = ui.available_size();
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        if rect.width() < 40.0 || rect.height() < 40.0 {
+            return;
+        }
+
+        if response.drag_started() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let uv_screen = Pos2::new(
+                    rect.left() + self.uv_pos[0] * rect.width(),
+                    rect.top() + self.uv_pos[1] * rect.height(),
+                );
+                self.uv_drag = uv_screen.distance(pos) < 42.0;
+            }
+        }
+        if self.uv_drag {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let x = ((pos.x - rect.left()) / rect.width()).clamp(0.04, 0.96);
+                let y = ((pos.y - rect.top()) / rect.height()).clamp(0.04, 0.96);
+                if (x - self.uv_pos[0]).abs() + (y - self.uv_pos[1]).abs() > 0.002 {
+                    self.uv_pos = [x, y];
+                    self.push_command(ChemistryCommand::SetUv {
+                        x,
+                        y,
+                        on: self.uv_on,
+                    });
+                }
+            }
+            if response.drag_stopped() {
+                self.uv_drag = false;
+            }
+        }
+
+        let particles: Vec<ParticleGpu> = self
+            .fluid
+            .particles
+            .iter()
+            .map(|p| {
+                let radius = match p.phase {
+                    FluidPhase::Bubble => 0.026,
+                    FluidPhase::Sodium => 0.032,
+                    FluidPhase::Crystal => 0.012,
+                    FluidPhase::Organic => 0.020,
+                    FluidPhase::Water => 0.018,
+                };
+                ParticleGpu {
+                    pos_radius: [p.pos[0], p.pos[1], radius, phase_code(p.phase) as f32],
+                    color_emission: [p.color[0], p.color[1], p.color[2], p.emission],
+                    uv_fluorescence: p.uv_color,
+                    motion: [p.seed, p.age, p.life, 0.0],
+                }
+            })
+            .collect();
+        let uniforms = LabUniforms {
+            viewport: [rect.width(), rect.height(), ui.input(|i| i.pixels_per_point), particles.len() as f32],
+            params: [self.time as f32, if cx.darkroom { 1.8 } else { 1.0 }, if self.uv_on { 1.0 } else { 0.0 }, if cx.darkroom { 1.0 } else { 0.0 }],
+            uv: [self.uv_pos[0], self.uv_pos[1], -0.32, -0.95],
+            gravity: [self.tilt_degrees.to_radians().sin(), self.tilt_degrees.to_radians().cos(), if self.heating { 1.0 } else { 0.0 }, if self.ice_bath { 1.0 } else { 0.0 }],
+            flags: [if self.stirring { 1.0 } else { 0.0 }, if cx.quiet { 1.0 } else { 0.0 }, 0.0, 0.0],
+        };
+        let callback = egui_wgpu::Callback::new_paint_callback(
+            rect,
+            GpuLabCallback::new(LabRenderData {
+                particles: Arc::new(particles),
+                uniforms,
+            }),
+        );
+        ui.painter().add(egui::Shape::Callback(callback));
+
+        let painter = ui.painter_at(rect);
+        draw_smoke(&painter, rect, &self.smoke);
+        if self.triggered.contains("golden_rain")
+            && (self.ice_bath || self.effects.get("golden_rain").copied().unwrap_or(0.0) > self.time)
+        {
+            draw_golden_rain(&painter, rect, self.time, cx.quiet);
+        }
+        for tree in &self.trees {
+            draw_garden_tree(&painter, rect, *tree, cx.quiet);
+        }
+        if self.effects.get("foam").copied().unwrap_or(0.0) > self.time {
+            draw_foam(&painter, rect, self.time, cx.quiet);
+        }
+        if self.effects.get("sodium").copied().unwrap_or(0.0) > self.time {
+            draw_sparks(&painter, rect, self.time, cx.quiet);
+        }
+        if self.effects.get("splash").copied().unwrap_or(0.0) > self.time {
+            draw_splash(&painter, rect, self.time, cx.quiet);
+        }
+        if self.hidden_unlocked {
+            draw_handcuffs(&painter, rect, self.time, self.hidden_at.unwrap_or(self.time), cx.quiet, cx.pal);
+        }
+        draw_uv_lamp(&painter, rect, self.uv_pos, self.uv_on, cx.pal);
+    }
+
+    fn render_panel(&mut self, ui: &mut Ui, cx: &EngineCtx<'_>) {
+        let pal = *cx.pal;
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_width(cx.bp.text_width(ui.available_width()));
+                ui.label(
+                    RichText::new("化学魔药台")
+                        .size(20.0)
+                        .color(pal.text)
+                        .family(crate::fonts::strong_family()),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("倾倒、倾斜、搅拌，再观察颜色与光如何移动。")
+                        .size(13.5)
+                        .color(pal.text_dim),
+                );
+                ui.add_space(12.0);
+
+                if let Some(prompt) = &self.prompt {
+                    widgets::gentle_note(ui, &format!("{} · {}", prompt.title, prompt.text), &pal);
+                    ui.add_space(10.0);
+                }
+                if let Some(badge) = &self.safety_badge {
+                    widgets::gentle_note(ui, badge, &pal);
+                    ui.add_space(10.0);
+                }
+
+                let readings = self.live_readouts();
+                let banner = self.invariant_banner();
+                widgets::readout_card(ui, "实时状态", "每次操作都会改变体系", &readings, banner.as_ref(), &pal);
+                ui.add_space(12.0);
+
+                ui.label(RichText::new("实验工具").size(14.0).color(pal.text).family(crate::fonts::strong_family()));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    tool_button(ui, "加热", self.heating, &pal, ChemistryCommand::SetTemperature(95.0), &mut self.pending_commands);
+                    tool_button(ui, "冰浴", self.ice_bath, &pal, ChemistryCommand::SetTemperature(4.0), &mut self.pending_commands);
+                    tool_button(ui, "常温", false, &pal, ChemistryCommand::SetTemperature(22.0), &mut self.pending_commands);
+                    tool_button(ui, "搅拌", self.stirring, &pal, ChemistryCommand::SetStirring(!self.stirring), &mut self.pending_commands);
+                    tool_button(ui, "通风橱", self.ventilation, &pal, ChemistryCommand::SetVentilation(!self.ventilation), &mut self.pending_commands);
+                    tool_button(ui, "紫外", self.uv_on, &pal, ChemistryCommand::SetUv { x: self.uv_pos[0], y: self.uv_pos[1], on: !self.uv_on }, &mut self.pending_commands);
+                    tool_button(ui, "投晶种", false, &pal, ChemistryCommand::Seed, &mut self.pending_commands);
+                    tool_button(ui, "摇一摇", false, &pal, ChemistryCommand::Shake, &mut self.pending_commands);
+                    tool_button(ui, "过滤", false, &pal, ChemistryCommand::Filter, &mut self.pending_commands);
+                    tool_button(ui, "洗杯", false, &pal, ChemistryCommand::Clean, &mut self.pending_commands);
+                });
+
+                ui.add_space(10.0);
+                let mut tilt = self.tilt_degrees;
+                if ui.add(egui::Slider::new(&mut tilt, -38.0..=38.0).text("烧杯倾斜")).changed() {
+                    self.push_command(ChemistryCommand::SetTilt(tilt));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let quality_label = if self.quality <= LOW_PARTICLES { "画质：省电 250" } else { "画质：细腻 450+" };
+                    if widgets::soft_button(ui, quality_label, &pal).clicked() {
+                        self.push_command(ChemistryCommand::SetQuality(if self.quality <= LOW_PARTICLES { DEFAULT_PARTICLES } else { LOW_PARTICLES }));
+                    }
+                });
+
+                ui.add_space(14.0);
+                ui.label(RichText::new("试剂架").size(14.0).color(pal.text).family(crate::fonts::strong_family()));
+                ui.add_space(6.0);
+                let mut categories: Vec<String> = Vec::new();
+                for reagent in &self.reagents {
+                    if !categories.contains(&reagent.category) {
+                        categories.push(reagent.category.clone());
+                    }
+                }
+                let mut any_down = false;
+                for category in categories {
+                    ui.label(RichText::new(&category).size(11.5).color(pal.text_dim));
+                    let hold = self.hold.clone();
+                    let mut pour: Option<(String, f32, f64, bool)> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for i in 0..self.reagents.len() {
+                            if self.reagents[i].category != category {
+                                continue;
+                            }
+                            let reagent = self.reagents[i].clone();
+                            let color = parse_hex(&reagent.color);
+                            let fill = Color32::from_rgba_unmultiplied((color[0] * 255.0) as u8, (color[1] * 255.0) as u8, (color[2] * 255.0) as u8, 46);
+                            let response = ui.add(
+                                egui::Button::new(RichText::new(&reagent.name).size(12.5).color(pal.text))
+                                    .fill(fill)
+                                    .stroke(egui::Stroke::new(1.0, pal.hairline))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .min_size(Vec2::new(112.0, 34.0)),
+                            );
+                            if response.contains_pointer() && ui.input(|i| i.pointer.primary_down()) {
+                                any_down = true;
+                                let now = ui.input(|i| i.time);
+                                if let Some(existing) = hold.as_ref().filter(|h| h.reagent == reagent.id) {
+                                    if now - existing.last_emit > 0.18 {
+                                        pour = Some((reagent.id.clone(), 0.18, now, false));
+                                    }
+                                } else {
+                                    pour = Some((reagent.id.clone(), 0.28, now, true));
+                                }
+                            }
+                        }
+                    });
+                    if let Some((id, amount, now, new_hold)) = pour {
+                        self.hold = Some(HoldState {
+                            reagent: id.clone(),
+                            started: if new_hold { now } else { self.hold.as_ref().map(|h| h.started).unwrap_or(now) },
+                            last_emit: now,
+                        });
+                        self.push_command(ChemistryCommand::Pour { reagent: id, amount });
+                    }
+                    ui.add_space(7.0);
+                }
+                if !any_down {
+                    self.hold = None;
+                }
+
+                if self.hidden_unlocked {
+                    ui.add_space(10.0);
+                    widgets::success_note(ui, "隐藏结局：狱中化学家 · 喜提银手镯一对", &pal);
+                    if widgets::primary_button(ui, "认罪洗杯", &pal).clicked() {
+                        self.push_command(ChemistryCommand::Clean);
+                    }
+                }
+            });
+    }
+
+    fn live_readouts(&self) -> Vec<Readout> {
+        vec![
+            Readout::new("温度", format!("{:.1}°C", self.temperature_c)),
+            Readout::new("pH", format!("{:.1}", self.ph)),
+            Readout::new("粒子", format!("{}", self.fluid.particles.len())),
+            Readout::new("纯度", format!("{:.1}%", self.purity)),
+        ]
+    }
+
+    fn invariant_banner(&self) -> Option<super::InvariantBanner> {
+        if self.hidden_unlocked {
+            Some(super::InvariantBanner::new(
+                "纯度 99.1% · 隐藏结局已解锁",
+                "银手镯已闭合，现实化学品不可模仿",
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn header_actions(&self) -> Vec<ActionSpec> {
+        vec![ActionSpec::header("ventilation", "通风橱", self.ventilation)]
+    }
+
+    fn dispatch(&mut self, action: &str) -> EngineOutcome {
+        if action == "ventilation" {
+            self.handle_chemistry(ChemistryCommand::SetVentilation(!self.ventilation));
+            EngineOutcome::CHANGED
+        } else {
+            EngineOutcome::IGNORED
+        }
+    }
+
+    fn handle_command(&mut self, command: &AppCommand) -> bool {
+        match command {
+            AppCommand::Chemistry(command) => self.handle_chemistry(command.clone()),
+            AppCommand::InjectReaction(spec) => self.inject_reaction(spec),
+            AppCommand::EngineAction { subject, action, .. } if *subject == Subject::Chemistry => self.dispatch(action).changed,
+            _ => false,
+        }
+    }
+
+    fn drain_commands(&mut self) -> Vec<AppCommand> {
+        std::mem::take(&mut self.pending_commands)
+    }
+
+    fn reset(&mut self) {
+        self.clean();
+    }
+
+    fn recent_reactions(&self) -> Vec<ReactionRecord> {
+        self.recent.iter().cloned().collect()
+    }
+
+    fn thought_prompt(&self) -> Option<ThoughtPrompt> {
+        self.prompt.clone()
+    }
+
+    fn snapshot(&self) -> EngineSnapshot {
+        EngineSnapshot {
+            subject: Subject::Chemistry,
+            geometry: None,
+            chemistry: Some(self.snapshot()),
+            raw: serde_json::json!({}),
+        }
+    }
+}
+
+fn tool_button(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    pal: &crate::theme::Palette,
+    command: ChemistryCommand,
+    queue: &mut Vec<AppCommand>,
+) {
+    if widgets::pill_button(ui, label, active, pal).clicked() {
+        queue.push(AppCommand::Chemistry(command));
+    }
+}
+
+fn phase_code(phase: FluidPhase) -> u8 {
+    match phase {
+        FluidPhase::Water => 0,
+        FluidPhase::Organic => 1,
+        FluidPhase::Crystal => 2,
+        FluidPhase::Bubble => 3,
+        FluidPhase::Sodium => 4,
+    }
+}
+
+fn parse_phase(raw: &str) -> FluidPhase {
+    match raw {
+        "organic" => FluidPhase::Organic,
+        "crystal" => FluidPhase::Crystal,
+        "bubble" => FluidPhase::Bubble,
+        "sodium" => FluidPhase::Sodium,
+        _ => FluidPhase::Water,
+    }
+}
+
+fn parse_hex(raw: &str) -> [f32; 4] {
+    let hex = raw.trim_start_matches('#');
+    if hex.len() != 6 {
+        return [0.7, 0.8, 0.9, 1.0];
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(180) as f32 / 255.0;
+    let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(200) as f32 / 255.0;
+    let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(220) as f32 / 255.0;
+    [r, g, b, 1.0]
+}
+
+fn pseudo(seed: f32) -> f32 {
+    let x = seed.sin() * 43758.5453;
+    x - x.floor()
+}
+
+fn draw_smoke(painter: &Painter, rect: Rect, smoke: &[SmokeParticle]) {
+    for s in smoke {
+        let alpha = (1.0 - s.age / s.life).clamp(0.0, 1.0) * s.color[3];
+        let color = Color32::from_rgba_unmultiplied(
+            (s.color[0] * 255.0) as u8,
+            (s.color[1] * 255.0) as u8,
+            (s.color[2] * 255.0) as u8,
+            (alpha * 255.0) as u8,
+        );
+        let radius = 7.0 + s.age * 13.0;
+        painter.circle_filled(
+            Pos2::new(rect.left() + s.pos[0] * rect.width(), rect.top() + s.pos[1] * rect.height()),
+            radius,
+            color,
+        );
+    }
+}
+
+fn draw_golden_rain(painter: &Painter, rect: Rect, time: f64, quiet: bool) {
+    for i in 0..24 {
+        let seed = i as f32 + 1.0;
+        let x = 0.28 + pseudo(seed * 3.7) * 0.44;
+        let progress = if quiet {
+            pseudo(seed * 5.1)
+        } else {
+            (time as f32 * 0.16 + pseudo(seed * 5.1)) % 1.0
+        };
+        let y = 0.22 + progress * 0.62;
+        let p = Pos2::new(rect.left() + x * rect.width(), rect.top() + y * rect.height());
+        let r = 1.8 + pseudo(seed * 8.3) * 2.2;
+        let color = Color32::from_rgba_unmultiplied(255, 196, 48, 220);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                p + Vec2::new(0.0, -r),
+                p + Vec2::new(r, 0.0),
+                p + Vec2::new(0.0, r),
+                p + Vec2::new(-r, 0.0),
+            ],
+            color,
+            Stroke::NONE,
+        ));
+    }
+}
+
+fn draw_garden_tree(painter: &Painter, rect: Rect, tree: GardenTree, quiet: bool) {
+    let origin = Pos2::new(rect.left() + tree.origin[0] * rect.width(), rect.top() + tree.origin[1] * rect.height());
+    let color = Color32::from_rgba_unmultiplied(
+        (tree.color[0] * 255.0) as u8,
+        (tree.color[1] * 255.0) as u8,
+        (tree.color[2] * 255.0) as u8,
+        210,
+    );
+    let sway = if quiet { 0.0 } else { (tree.seed * 4.0 + tree.growth * 5.0).sin() * 0.05 };
+    draw_branch(painter, origin, 34.0 * tree.growth, -std::f32::consts::FRAC_PI_2 + sway, 4, color, tree.seed);
+}
+
+fn draw_branch(painter: &Painter, start: Pos2, length: f32, angle: f32, depth: usize, color: Color32, seed: f32) {
+    if depth == 0 || length < 2.0 {
+        return;
+    }
+    let end = start + Vec2::new(angle.cos(), angle.sin()) * length;
+    painter.line_segment([start, end], Stroke::new((depth as f32 * 0.55).max(1.0), color));
+    let spread = 0.42 + pseudo(seed + depth as f32) * 0.28;
+    draw_branch(painter, end, length * 0.70, angle - spread, depth - 1, color, seed + 1.7);
+    draw_branch(painter, end, length * 0.66, angle + spread, depth - 1, color, seed + 3.1);
+}
+
+fn draw_foam(painter: &Painter, rect: Rect, time: f64, quiet: bool) {
+    let center = Pos2::new(rect.left() + rect.width() * 0.5, rect.top() + rect.height() * 0.18);
+    for i in 0..22 {
+        let phase = if quiet { i as f32 } else { i as f32 + time as f32 * 1.4 };
+        let x = center.x + (pseudo(phase * 2.3) - 0.5) * 150.0;
+        let y = center.y - pseudo(phase * 4.7) * 78.0;
+        let r = 5.0 + pseudo(phase * 6.1) * 13.0;
+        let color = [Color32::from_rgba_unmultiplied(255, 105, 170, 125), Color32::from_rgba_unmultiplied(95, 220, 235, 120), Color32::from_rgba_unmultiplied(250, 205, 70, 120)][i % 3];
+        painter.circle_filled(Pos2::new(x, y), r, color);
+    }
+}
+
+fn draw_sparks(painter: &Painter, rect: Rect, time: f64, quiet: bool) {
+    let center = Pos2::new(rect.left() + rect.width() * 0.5, rect.top() + rect.height() * 0.64);
+    for i in 0..18 {
+        let angle = if quiet { i as f32 * 0.7 } else { i as f32 * 0.7 + time as f32 * 2.0 };
+        let inner = 12.0 + pseudo(i as f32) * 10.0;
+        let outer = inner + 8.0 + pseudo(i as f32 + 9.0) * 18.0;
+        let dir = Vec2::new(angle.cos(), angle.sin());
+        painter.line_segment([center + dir * inner, center + dir * outer], Stroke::new(1.6, Color32::from_rgba_unmultiplied(255, 205, 70, 190)));
+    }
+}
+
+fn draw_splash(painter: &Painter, rect: Rect, time: f64, quiet: bool) {
+    let center = Pos2::new(rect.left() + rect.width() * 0.5, rect.top() + rect.height() * 0.42);
+    for i in 0..16 {
+        let angle = std::f32::consts::PI + i as f32 / 15.0 * std::f32::consts::PI;
+        let distance = if quiet { 34.0 } else { 28.0 + pseudo(i as f32 + time as f32) * 42.0 };
+        let p = center + Vec2::new(angle.cos(), angle.sin()) * distance;
+        painter.circle_filled(p, 2.5, Color32::from_rgba_unmultiplied(190, 220, 235, 170));
+    }
+}
+
+fn draw_uv_lamp(painter: &Painter, rect: Rect, uv: [f32; 2], on: bool, pal: &crate::theme::Palette) {
+    let p = Pos2::new(rect.left() + uv[0] * rect.width(), rect.top() + uv[1] * rect.height());
+    let dir = Vec2::new(-0.32, -0.95).normalized();
+    let normal = Vec2::new(-dir.y, dir.x);
+    let tip = p + dir * 18.0;
+    let a = tip + normal * 42.0;
+    let b = tip - normal * 42.0;
+    let cone = Color32::from_rgba_unmultiplied(120, 80, 255, if on { 24 } else { 10 });
+    painter.add(egui::Shape::convex_polygon(vec![p, a, b], cone, Stroke::NONE));
+    painter.circle_filled(p, 10.0, pal.card);
+    painter.circle_stroke(p, 10.0, Stroke::new(1.4, if on { pal.given } else { pal.text_dim }));
+    painter.circle_filled(tip, 3.2, if on { Color32::from_rgb(155, 110, 255) } else { pal.text_dim });
+}
+
+fn draw_handcuffs(painter: &Painter, rect: Rect, now: f64, start: f64, quiet: bool, pal: &crate::theme::Palette) {
+    let t = if quiet {
+        1.0
+    } else {
+        ((now - start) / 0.8).clamp(0.0, 1.0) as f32
+    };
+    let center = rect.center();
+    let separation = 46.0 + (1.0 - t) * 54.0;
+    let silver = Color32::from_rgb(196, 204, 214);
+    for side in [-1.0_f32, 1.0] {
+        let c = center + Vec2::new(side * separation, 8.0);
+        painter.circle_stroke(c, 25.0, Stroke::new(5.0, silver));
+        painter.circle_stroke(c, 18.0, Stroke::new(1.2, pal.text_dim));
+    }
+    let y = center.y + 8.0;
+    painter.line_segment([center + Vec2::new(-separation + 25.0, y), center + Vec2::new(separation - 25.0, y)], Stroke::new(4.0, silver));
+    for i in 0..4 {
+        let x = center.x - 18.0 + i as f32 * 12.0;
+        painter.circle_stroke(Pos2::new(x, y), 6.0, Stroke::new(1.5, pal.text_dim));
+    }
+}
+
+fn load_reagents() -> Vec<Reagent> {
+    let raw = include_str!("../../assets/chem/reagents.json");
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.get("reagents").cloned())
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_else(fallback_reagents)
+}
+
+fn load_reactions() -> Vec<ReactionDef> {
+    let raw = include_str!("../../assets/chem/reactions.json");
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.get("reactions").cloned())
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_else(fallback_reactions)
+}
+
+fn fallback_reagents() -> Vec<Reagent> {
+    macro_rules! r {
+        ($id:expr,$name:expr,$cat:expr,$color:expr,$phase:expr,$density:expr,$emission:expr,$uv:expr,$hint:expr,$prompt:expr) => {
+            Reagent { id:$id.into(), name:$name.into(), category:$cat.into(), color:$color.into(), phase:$phase.into(), density:$density, emission:$emission, uv_color:$uv.into(), system_hint:$hint.into(), wonder_prompt:$prompt.into() }
+        };
+    }
+    vec![
+        r!("water","清水","基础液体","#BFD9E8","water",1.0,0.0,"#000000","中性水相","先倒一点清水。"),
+        r!("luminol","鲁米诺","冷光试剂","#D8F6FF","water",1.0,0.12,"#00E5FF","化学发光","等三种试剂相遇。"),
+        r!("hydrogen_peroxide","过氧化氢","氧化剂","#D9EFF5","water",1.05,0.0,"#000000","氧化剂","它会释放氧气。"),
+        r!("potassium_ferricyanide","铁氰化钾","催化剂","#E6D7A8","water",1.1,0.0,"#000000","电子转移介体","少量加入。"),
+        r!("fluorescein_sodium","荧光素钠","紫外荧光","#9CF25C","water",1.1,0.02,"#39FF14","绿色荧光","用紫外扫一扫。"),
+        r!("rhodamine_b","罗丹明B","紫外荧光","#FF4FA3","water",1.1,0.02,"#FF1F8F","玫红荧光","紫外下醒来。"),
+        r!("quinine","硫酸奎宁","紫外荧光","#BFE9FF","water",1.1,0.02,"#66CCFF","蓝色荧光","冰透蓝。"),
+        r!("chloroform","重质有机溶剂","有机相","#E7D8C7","organic",1.5,0.0,"#000000","不溶于水","静置分层。"),
+        r!("iodine","碘水","萃取试剂","#9B5BC2","water",1.08,0.0,"#000000","萃取","摇一摇。"),
+        r!("bz_reagent","BZ振荡试剂","振荡反应","#D99A2B","water",1.05,0.08,"#000000","化学振荡","颜色会呼吸。"),
+        r!("lead_nitrate","硝酸铅","沉淀试剂","#E8E2C8","water",1.12,0.0,"#000000","铅离子","黄沉淀。"),
+        r!("potassium_iodide","碘化钾","沉淀试剂","#E5E9DF","water",1.1,0.0,"#000000","碘离子","金雨。"),
+        r!("sodium_acetate","过饱和醋酸钠","结晶试剂","#E4F1EE","water",1.1,0.0,"#000000","亚稳溶液","投晶种。"),
+        r!("sodium_silicate","硅酸钠水玻璃","晶体花园","#C9E4DF","water",1.15,0.0,"#000000","硅酸盐","长出晶枝。"),
+        r!("copper_sulfate","硫酸铜","金属盐","#58A9E8","water",1.12,0.0,"#000000","铜离子","蓝色珊瑚。"),
+        r!("cobalt_chloride","氯化钴","金属盐","#FF8FB8","crystal",1.2,0.0,"#000000","钴盐","粉色晶枝。"),
+        r!("nickel_sulfate","硫酸镍","金属盐","#69D6A4","crystal",1.2,0.0,"#000000","镍盐","绿色晶枝。"),
+        r!("ferric_chloride","氯化铁","金属盐","#C98A45","water",1.15,0.0,"#000000","铁离子","等待另一滴。"),
+        r!("potassium_permanganate","高锰酸钾","变色试剂","#8E2DBE","water",1.08,0.0,"#000000","强氧化剂","慢慢变色。"),
+        r!("ammonia","氨水","配合试剂","#D8F1F2","water",0.96,0.0,"#000000","铜配合物","先浅蓝后深蓝。"),
+        r!("potassium_thiocyanate","硫氰酸钾","配合试剂","#E7E9F0","water",1.1,0.0,"#000000","血红配合物","红色拉丝。"),
+        r!("concentrated_peroxide","浓过氧化氢","发泡试剂","#D8F2F7","water",1.1,0.0,"#000000","快速分解","泡沫涌出。"),
+        r!("foam_pigment","发泡色素","发泡试剂","#FF6FAE","water",1.0,0.08,"#FF6FAE","泡沫颜色","给泡沫颜色。"),
+        r!("sodium_metal","金属钠块","高能彩蛋","#E7E3D8","sodium",1.8,0.15,"#FFD24A","抽象演示","弹跳火花。"),
+        r!("copper_metal","铜片","高能彩蛋","#C9793E","crystal",1.5,0.0,"#000000","抽象演示","打开通风橱。"),
+        r!("concentrated_nitric","浓硝酸","高能彩蛋","#E8DCA6","water",1.25,0.0,"#000000","抽象演示","红棕烟雾。"),
+        r!("concentrated_sulfuric","浓硫酸","安全彩蛋","#E6D9B8","water",1.4,0.0,"#000000","抽象演示","顺序很重要。"),
+        r!("phenolphthalein","酚酞","指示剂","#F3D9E8","water",1.0,0.0,"#000000","酸碱指示剂","碱性呈紫红。"),
+        r!("blue_crystal_a","蓝晶前体A","隐藏结局","#2D7CFF","water",1.1,0.12,"#2D7CFF","游戏化代号","等待蓝色。"),
+        r!("catalyst_b","特种催化剂B","隐藏结局","#A66BFF","water",1.1,0.1,"#A66BFF","游戏化代号","升温之后。"),
+        r!("reducer","还原剂","变色试剂","#E6E0C9","water",1.05,0.0,"#000000","还原","紫色退去。"),
+        r!("alkali","碱液","变色试剂","#D7E9E2","water",1.1,0.0,"#000000","碱性环境","换一条路。"),
+    ]
+}
+
+fn fallback_reactions() -> Vec<ReactionDef> {
+    macro_rules! r {
+        ($id:expr,$name:expr,$ingredients:expr,$effect:expr,$prompt:expr) => {
+            ReactionDef { id:$id.into(), name:$name.into(), ingredients:$ingredients.iter().map(|s| s.to_string()).collect(), effect:$effect.into(), prompt:$prompt.into() }
+        };
+    }
+    vec![
+        r!("luminol","鲁米诺冷光",["luminol","hydrogen_peroxide","potassium_ferricyanide"],"luminol_glow","冰川蓝星河。"),
+        r!("fluorescein","霓虹绿荧光",["fluorescein_sodium"],"fluorescence_green","紫外下发亮。"),
+        r!("rhodamine","赛博玫红荧光",["rhodamine_b"],"fluorescence_pink","局部发亮。"),
+        r!("quinine","冰透蓝荧光",["quinine"],"fluorescence_blue","冰透蓝。"),
+        r!("extraction","双相萃取",["chloroform","iodine"],"extraction","紫色到底层。"),
+        r!("bz","BZ 化学振荡",["bz_reagent"],"bz_oscillation","颜色呼吸。"),
+        r!("golden_rain","黄金雨",["lead_nitrate","potassium_iodide"],"golden_rain","金色晶体雨。"),
+        r!("hot_ice","瞬冻热冰",["sodium_acetate"],"hot_ice","投下晶种。"),
+        r!("garden_copper","铜之化学花园",["sodium_silicate","copper_sulfate"],"garden_blue","蓝色珊瑚树。"),
+        r!("garden_cobalt","钴之化学花园",["sodium_silicate","cobalt_chloride"],"garden_pink","粉色晶枝。"),
+        r!("garden_nickel","镍之化学花园",["sodium_silicate","nickel_sulfate"],"garden_green","绿色晶枝。"),
+        r!("garden_iron","铁之化学花园",["sodium_silicate","ferric_chloride"],"garden_amber","暖金晶枝。"),
+        r!("chameleon_alkali","化学变色龙·碱",["potassium_permanganate","alkali"],"chameleon","渐变羽流。"),
+        r!("chameleon_reducer","化学变色龙·还原",["potassium_permanganate","reducer"],"chameleon","逐层退色。"),
+        r!("copper_complex","铜氨配合物",["copper_sulfate","ammonia"],"copper_complex","浅蓝变深蓝。"),
+        r!("blood_complex","血红色配合物",["ferric_chloride","potassium_thiocyanate"],"blood_complex","血红十字。"),
+        r!("elephant_toothpaste","大象牙膏",["concentrated_peroxide","foam_pigment","potassium_iodide"],"foam_column","彩色泡沫柱。"),
+        r!("sodium","钠块弹跳",["sodium_metal"],"sodium_dance","火花与紫尾迹。"),
+        r!("copper_nitric","铜与浓硝酸",["copper_metal","concentrated_nitric"],"copper_nitric","红棕烟雾。"),
+        r!("acid_splash","向酸中倒水",["concentrated_sulfuric","water"],"acid_splash","记住安全顺序。"),
+        r!("hidden_ending","隐藏结局·狱中化学家",["blue_crystal_a","catalyst_b"],"hidden_ending","纯度 99.1%。"),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_试剂与反应库完整加载() {
+        assert!(load_reagents().len() >= 30);
+        assert!(load_reactions().len() >= 20);
+    }
+
+    #[test]
+    fn 鲁米诺三试剂触发冷光并记录快照() {
+        let mut engine = ChemistryEngine::new(None);
+        engine.pour("luminol", 0.6);
+        engine.pour("hydrogen_peroxide", 0.6);
+        engine.pour("potassium_ferricyanide", 0.6);
+        assert!(engine.triggered.contains("luminol"));
+        assert!(engine.fluid.particles.iter().any(|p| p.emission > 1.0));
+        let snapshot = engine.snapshot();
+        assert!(snapshot.particle_count >= DEFAULT_PARTICLES);
+        assert!(snapshot.concentrations.contains_key("luminol"));
+    }
+
+    #[test]
+    fn 隐藏结局延迟解锁且纯度跳到九十九点一() {
+        let mut engine = ChemistryEngine::new(None);
+        engine.pour("blue_crystal_a", 0.6);
+        engine.pour("catalyst_b", 0.6);
+        assert!(!engine.hidden_unlocked);
+        engine.time = 1.1;
+        engine.update_effects(1.1);
+        assert!(engine.hidden_unlocked);
+        assert!((engine.purity - 99.1).abs() < 0.01);
+        assert!(engine
+            .recent_reactions()
+            .iter()
+            .any(|r| r.id == "hidden_ending"));
+    }
+
+    #[test]
+    fn 统一化学命令改变仪器状态() {
+        let mut engine = ChemistryEngine::new(None);
+        assert!(engine.handle_command(&AppCommand::Chemistry(ChemistryCommand::SetStirring(true))));
+        assert!(engine.stirring);
+        assert!(engine.handle_command(&AppCommand::Chemistry(ChemistryCommand::SetVentilation(true))));
+        assert!(engine.ventilation);
+        assert!(engine.handle_command(&AppCommand::Chemistry(ChemistryCommand::SetTilt(20.0))));
+        assert_eq!(engine.tilt_degrees, 20.0);
+    }
+}

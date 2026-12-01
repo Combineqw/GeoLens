@@ -20,6 +20,7 @@ pub struct Snapshot {
     path: PathBuf,
     frame: u32,
     requested: bool,
+    capture_frame: u32,
 }
 
 impl Snapshot {
@@ -28,8 +29,44 @@ impl Snapshot {
         if std::env::var("GEOLENS_DARK").is_ok() {
             inner.set_dark(true);
         }
+        if let Ok(key) = std::env::var("GEOLENS_SUBJECT") {
+            if let Some(subject) = geolens_core::Subject::from_key(key.trim()) {
+                inner.set_subject(subject);
+            }
+        }
         if let Ok(id) = std::env::var("GEOLENS_LEVEL") {
             inner.preview_level(id.trim());
+        }
+        if let Ok(list) = std::env::var("GEOLENS_CHEM_REAGENTS") {
+            for reagent in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                inner.enqueue(geolens_ui::AppCommand::Chemistry(
+                    geolens_ui::ChemistryCommand::Pour {
+                        reagent: reagent.to_string(),
+                        amount: 0.6,
+                    },
+                ));
+            }
+        }
+        if std::env::var("GEOLENS_CHEM_UV").is_ok() {
+            inner.enqueue(geolens_ui::AppCommand::Chemistry(
+                geolens_ui::ChemistryCommand::SetUv {
+                    x: 0.62,
+                    y: 0.30,
+                    on: true,
+                },
+            ));
+        }
+        if std::env::var("GEOLENS_CHEM_STIR").is_ok() {
+            inner.enqueue(geolens_ui::AppCommand::Chemistry(
+                geolens_ui::ChemistryCommand::SetStirring(true),
+            ));
+        }
+        if let Ok(temp) = std::env::var("GEOLENS_CHEM_TEMP") {
+            if let Ok(target) = temp.trim().parse::<f32>() {
+                inner.enqueue(geolens_ui::AppCommand::Chemistry(
+                    geolens_ui::ChemistryCommand::SetTemperature(target),
+                ));
+            }
         }
         if let Ok(raw) = std::env::var("GEOLENS_DRAG") {
             let mut it = raw.split(',');
@@ -49,11 +86,17 @@ impl Snapshot {
                 inner.jump_to_step(n);
             }
         }
+        let capture_frame = std::env::var("GEOLENS_SNAPSHOT_FRAMES")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .unwrap_or(12)
+            .max(1);
         Self {
             inner,
             path,
             frame: 0,
             requested: false,
+            capture_frame,
         }
     }
 }
@@ -64,7 +107,7 @@ impl eframe::App for Snapshot {
         self.frame += 1;
 
         // 等字体上屏、阻尼动画收敛之后再截，否则抓到的是半透明中间帧
-        if self.frame == 12 && !self.requested {
+        if self.frame == self.capture_frame && !self.requested {
             self.requested = true;
             let path = self.path.clone();
             ui.ctx().request_screenshot(move |image| {
@@ -75,7 +118,7 @@ impl eframe::App for Snapshot {
                 }
             });
         }
-        if self.frame > 16 {
+        if self.frame > self.capture_frame + 4 {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Close);
         }

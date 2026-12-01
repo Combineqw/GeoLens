@@ -9,7 +9,8 @@
 //! * [`model`] 微关卡数据模型 + 内容自检 `MicroLevel::validate`；
 //! * [`state`] 微关卡状态机（零计时、零惩罚、随时可求助）；
 //! * [`progress`] 本地进度记录（单 JSON 文件、原子写入）；
-//! * [`curriculum`] 课程骨架与样例关。
+//! * [`curriculum`] 课程骨架与样例关；
+//! * [`subject`] 四门学科身份（几何 / 函数 / 物理 / 化学）。
 //!
 //! 设计上刻意**不提供**的 API：倒计时、生命值、连续打卡、排行榜。
 //! 想要加这些功能的人，得先改这个文件里的注释——这是一种有意的摩擦。
@@ -22,6 +23,7 @@ pub mod geom;
 pub mod model;
 pub mod progress;
 pub mod state;
+pub mod subject;
 
 pub use curriculum::{
     advanced_units, basic_units, first_level, level_by_id, pigfoot_level, sample_level, UnitSpec,
@@ -32,6 +34,7 @@ pub use geom::Pt;
 pub use model::{ArcDep, Condition, DragBinding, MicroLevel, PtRef, Step, StepKind, Variant, BRIEF_LIMIT};
 pub use progress::{LevelRecord, Progress, ProgressStore};
 pub use state::{DragOutcome, Feedback, Session, Submit};
+pub use subject::Subject;
 
 /// 一句话说明是否合格（≤ [`BRIEF_LIMIT`] 字）。
 pub fn brief_ok(text: &str) -> bool {

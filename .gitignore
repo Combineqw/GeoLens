@@ -1,3 +1,46 @@
-/target
-/shots
+/target/
+/out/
+/dist/
+
+# 本地开发截图与编译产物
+/shots/
 *.bmp
+
+# 环境变量与本地密钥
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.asc
+secrets/
+.secrets/
+credentials/
+.credentials/
+local.properties
+*.local
+
+# 日志
+*.log
+logs/
+
+# IDE / 编辑器缓存
+.idea/
+.vscode/
+.vscode-server/
+.fleet/
+.history/
+*.iml
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Rust / Android 本地缓存
+.cargo/config.local.toml
+.kotlin/
+.gradle/

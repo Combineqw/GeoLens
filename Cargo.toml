@@ -21,11 +21,16 @@ repository = "local"
 geolens-core = { path = "crates/geolens-core" }
 geolens-ui = { path = "crates/geolens-ui" }
 
-# UI 与画板：纯 Rust，无 WebView。
+# UI 与画板：纯 Rust，无 WebView。锁定 0.37 系列，GPU 化学台复用同一 eframe 渲染器。
 egui = "0.37"
-eframe = "0.37"
+eframe = { version = "0.37", default-features = false, features = [
+    "accesskit", "clipboard", "default_fonts", "links", "system_fonts", "wgpu",
+] }
+egui-wgpu = "0.37"
+wgpu = "30.0"
+bytemuck = { version = "1", features = ["derive"] }
 
-# 本地轻量进度记录（JSON，单文件，原子写入）。
+# 本地轻量进度记录与 MCP 指令/快照（JSON，单文件、原子写入）。
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

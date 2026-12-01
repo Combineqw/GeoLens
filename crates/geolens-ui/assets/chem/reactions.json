@@ -1,0 +1,25 @@
+{
+  "reactions": [
+    {"id":"luminol","name":"鲁米诺冷光","ingredients":["luminol","hydrogen_peroxide","potassium_ferricyanide"],"effect":"luminol_glow","prompt":"三种试剂相遇，杯里亮起冰川蓝的星河。"},
+    {"id":"fluorescein","name":"霓虹绿荧光","ingredients":["fluorescein_sodium"],"effect":"fluorescence_green","prompt":"暗室里扫过紫外光，绿色荧光醒来。"},
+    {"id":"rhodamine","name":"赛博玫红荧光","ingredients":["rhodamine_b"],"effect":"fluorescence_pink","prompt":"玫红只在被紫外照到的位置发亮。"},
+    {"id":"quinine","name":"冰透蓝荧光","ingredients":["quinine"],"effect":"fluorescence_blue","prompt":"像冰一样的蓝，沿着羽流慢慢扩散。"},
+    {"id":"extraction","name":"双相萃取","ingredients":["chloroform","iodine"],"effect":"extraction","prompt":"摇匀后静置，紫色会重新聚到下层。"},
+    {"id":"bz","name":"BZ 化学振荡","ingredients":["bz_reagent"],"effect":"bz_oscillation","prompt":"琥珀、钴蓝、紫红正在轮流经过每个角落。"},
+    {"id":"golden_rain","name":"黄金雨","ingredients":["lead_nitrate","potassium_iodide"],"effect":"golden_rain","prompt":"加热时沉淀溶解，冰浴后又下起金色晶体雨。"},
+    {"id":"hot_ice","name":"瞬冻热冰","ingredients":["sodium_acetate"],"effect":"hot_ice","prompt":"投下晶种，凝结波会从一点席卷整杯。"},
+    {"id":"garden_copper","name":"铜之化学花园","ingredients":["sodium_silicate","copper_sulfate"],"effect":"garden_blue","prompt":"杯底长出一棵蓝色的珊瑚树。"},
+    {"id":"garden_cobalt","name":"钴之化学花园","ingredients":["sodium_silicate","cobalt_chloride"],"effect":"garden_pink","prompt":"粉色晶枝正在轻轻摇晃。"},
+    {"id":"garden_nickel","name":"镍之化学花园","ingredients":["sodium_silicate","nickel_sulfate"],"effect":"garden_green","prompt":"绿色晶体从海底向上分叉。"},
+    {"id":"garden_iron","name":"铁之化学花园","ingredients":["sodium_silicate","ferric_chloride"],"effect":"garden_amber","prompt":"暖金色晶枝在杯底慢慢展开。"},
+    {"id":"chameleon_alkali","name":"化学变色龙·碱","ingredients":["potassium_permanganate","alkali"],"effect":"chameleon","prompt":"紫红、墨绿、棕黄依次拉出柔和羽流。"},
+    {"id":"chameleon_reducer","name":"化学变色龙·还原","ingredients":["potassium_permanganate","reducer"],"effect":"chameleon","prompt":"颜色从接触点开始，一层层向外传递。"},
+    {"id":"copper_complex","name":"铜氨配合物","ingredients":["copper_sulfate","ammonia"],"effect":"copper_complex","prompt":"少量氨水先给出浅蓝沉淀，过量后溶成深蓝。"},
+    {"id":"blood_complex","name":"血红色配合物","ingredients":["ferric_chloride","potassium_thiocyanate"],"effect":"blood_complex","prompt":"血红色从滴入点拉出细丝，再缓缓散开。"},
+    {"id":"elephant_toothpaste","name":"大象牙膏","ingredients":["concentrated_peroxide","foam_pigment","potassium_iodide"],"effect":"foam_column","prompt":"彩色泡沫柱正从杯口翻滚涌出。"},
+    {"id":"sodium","name":"钠块弹跳","ingredients":["sodium_metal"],"effect":"sodium_dance","prompt":"钠块在水面弹跳，金黄火花拖出紫色尾迹。"},
+    {"id":"copper_nitric","name":"铜与浓硝酸","ingredients":["copper_metal","concentrated_nitric"],"effect":"copper_nitric","prompt":"翠绿液体上方升起红棕 NO₂ 烟雾。"},
+    {"id":"acid_splash","name":"向酸中倒水","ingredients":["concentrated_sulfuric","water"],"effect":"acid_splash","prompt":"顺序错误会剧烈放热，先记住安全徽章。"},
+    {"id":"hidden_ending","name":"隐藏结局·狱中化学家","ingredients":["blue_crystal_a","catalyst_b"],"effect":"hidden_ending","prompt":"升温结晶后，纯度悄悄跳到了 99.1%。"}
+  ]
+}
