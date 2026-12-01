@@ -1,0 +1,13 @@
+[package]
+name = "geolens-ui"
+description = "GeoLens 界面与画板层：低刺激极简主题、中文字体、响应式双端布局"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+geolens-core = { workspace = true }
+egui = { workspace = true }
+eframe = { workspace = true }

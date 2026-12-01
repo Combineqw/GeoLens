@@ -1,0 +1,19 @@
+[package]
+name = "geolens-android"
+description = "GeoLens 安卓入口（第三阶段实现，当前为骨架，不参与主工程构建）"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# 独立 workspace：主工程把它 exclude 掉了，单独构建时不要把 workspace 继承过来。
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# 第三阶段才会真正用到的依赖，先写好版本，避免到时候再查一遍。
+[dependencies]
+geolens-core = { path = "../geolens-core" }
+geolens-ui = { path = "../geolens-ui" }

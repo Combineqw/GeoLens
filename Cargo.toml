@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/geolens-core",
+    "crates/geolens-ui",
+    "crates/geolens-desktop",
+]
+# 安卓入口在第三阶段落地，先排除在 workspace 之外，
+# 保证在没装 Android SDK/NDK 的机器上 `cargo build` 依旧全绿。
+exclude = ["crates/geolens-android"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["GeoLens"]
+repository = "local"
+
+[workspace.dependencies]
+geolens-core = { path = "crates/geolens-core" }
+geolens-ui = { path = "crates/geolens-ui" }
+
+# UI 与画板：纯 Rust，无 WebView。
+egui = "0.37"
+eframe = "0.37"
+
+# 本地轻量进度记录（JSON，单文件，原子写入）。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# 开发期：内核对数不追求性能，但画板交互要跟手，默认 debug 也够用。
+[profile.dev.package."*"]
+opt-level = 1

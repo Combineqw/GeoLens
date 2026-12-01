@@ -1,0 +1,12 @@
+[package]
+name = "geolens-core"
+description = "GeoLens 纯计算内核：几何图元、拖动约束、微关卡状态机、本地进度"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

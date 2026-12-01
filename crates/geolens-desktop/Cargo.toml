@@ -1,0 +1,17 @@
+[package]
+name = "geolens-desktop"
+description = "GeoLens Windows 桌面启动器（eframe）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "geolens"
+path = "src/main.rs"
+
+[dependencies]
+geolens-core = { workspace = true }
+geolens-ui = { workspace = true }
+eframe = { workspace = true }
