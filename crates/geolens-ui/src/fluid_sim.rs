@@ -189,7 +189,7 @@ impl FluidSim {
         uv_color: [f32; 4],
         amount: usize,
     ) {
-        let amount = amount.min(self.quality.saturating_sub(self.particles.len()));
+        let amount = amount.min(self.quality);
         for _ in 0..amount {
             let x = 0.5 + (self.next_random() - 0.5) * 0.055;
             let y = TOP - 0.018 - self.next_random() * 0.018;
@@ -202,7 +202,7 @@ impl FluidSim {
                 (self.next_random() - 0.5) * 0.055,
                 -0.24 - self.next_random() * 0.12,
             ];
-            self.push_particle(particle);
+            self.push_poured_particle(particle);
         }
     }
 
@@ -231,6 +231,28 @@ impl FluidSim {
         self.particles.push(particle);
         self.temperatures.push(0.5);
         Some(index)
+    }
+
+    fn push_poured_particle(&mut self, particle: Particle) {
+        if self.particles.len() < self.quality {
+            self.push_particle(particle);
+            return;
+        }
+        // 初始清水已经占满画质配额；满杯时回收水/气泡槽位，不能静默丢弃新试剂。
+        let len = self.particles.len();
+        let start = ((particle.seed * len as f32) as usize).min(len - 1);
+        if let Some(index) = (0..len)
+            .map(|offset| (start + offset) % len)
+            .find(|&index| {
+                matches!(
+                    self.particles[index].phase,
+                    FluidPhase::Water | FluidPhase::Bubble
+                )
+            })
+        {
+            self.particles[index] = particle;
+            self.temperatures[index] = 0.5;
+        }
     }
 
     pub fn set_gravity_tilt(&mut self, degrees: f32) {
@@ -862,6 +884,23 @@ mod tests {
             assert!(result.is_none());
         }
         assert_eq!(sim.particles.len(), LOW_PARTICLES);
+    }
+
+    #[test]
+    fn pouring_into_full_cup_recycles_water_slots() {
+        let mut sim = FluidSim::new(LOW_PARTICLES);
+        assert_eq!(sim.particles.len(), LOW_PARTICLES);
+        sim.pour(
+            FluidPhase::Organic,
+            1.5,
+            [0.5, 0.1, 0.7, 1.0],
+            0.0,
+            [0.0; 4],
+            24,
+        );
+        assert_eq!(sim.particles.len(), LOW_PARTICLES);
+        assert_eq!(sim.count_phase(FluidPhase::Organic), 24);
+        assert_eq!(sim.temperatures.len(), sim.particles.len());
     }
 
     #[test]

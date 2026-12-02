@@ -240,6 +240,12 @@ impl ChemistryEngine {
         if reagent.id == "ammonia" {
             self.ph = (self.ph + 0.8).min(14.0);
         }
+        if reagent.id == "dilute_acid" {
+            self.ph = (self.ph - 1.6).max(0.0);
+        }
+        if reagent.id == "concentrated_nitric" || reagent.id == "concentrated_sulfuric" {
+            self.ph = (self.ph - 1.2).max(0.0);
+        }
 
         self.prompt = Some(ThoughtPrompt {
             title: reagent.name.clone(),
@@ -247,7 +253,27 @@ impl ChemistryEngine {
             system_hint: Some(reagent.system_hint.clone()),
         });
         self.check_reactions();
+        // 指示剂颜色由当前 pH 决定，而不是只播放一次反应，因此可反复酸碱切换。
+        self.refresh_phenolphthalein();
         true
+    }
+
+    fn refresh_phenolphthalein(&mut self) {
+        if !self.added.contains("phenolphthalein") {
+            return;
+        }
+        let pinkness = ((self.ph - 7.0) / 1.2).clamp(0.0, 1.0);
+        let clear = [0.78, 0.90, 0.94, 0.72];
+        let pink = [0.96, 0.10, 0.46, 0.94];
+        let mut color = [0.0; 4];
+        for channel in 0..4 {
+            color[channel] = clear[channel] + (pink[channel] - clear[channel]) * pinkness;
+        }
+        for particle in &mut self.fluid.particles {
+            if particle.phase == FluidPhase::Water {
+                particle.color = color;
+            }
+        }
     }
 
     fn check_reactions(&mut self) {
@@ -325,7 +351,14 @@ impl ChemistryEngine {
                     42,
                 );
             }
-            "hot_ice" => {}
+            "hot_ice" => {
+                self.prompt = Some(ThoughtPrompt {
+                    title: "瞬冻热冰 · 等待晶种".into(),
+                    text: "过饱和醋酸钠已就位：点击实验工具里的「投晶种」，观察凝结波扩散。".into(),
+                    system_hint: Some("结晶会从投种点向外推进，并释放热量".into()),
+                });
+            }
+            "phenolphthalein_color" => self.refresh_phenolphthalein(),
             "garden_blue" | "garden_pink" | "garden_green" | "garden_amber" => {
                 let color = match reaction.effect.as_str() {
                     "garden_pink" => [1.0, 0.42, 0.68, 1.0],
@@ -442,10 +475,23 @@ impl ChemistryEngine {
             });
             return true;
         }
+        if self.effects.get("freeze").copied().unwrap_or(0.0) > self.time {
+            self.prompt = Some(ThoughtPrompt {
+                title: "凝结波正在扩散".into(),
+                text: "等这一波结晶完成，再决定是否重新洗杯观察。".into(),
+                system_hint: None,
+            });
+            return true;
+        }
         self.fluid
             .trigger_crystallization([0.5, 0.72], [0.72, 0.92, 1.0, 0.96]);
         self.temperature_c += 12.0;
         self.effects.insert("freeze".into(), self.time + 4.0);
+        self.prompt = Some(ThoughtPrompt {
+            title: "晶种已落下".into(),
+            text: "凝结波正从投种点向整杯扩散，温度读数会随放热上升。".into(),
+            system_hint: None,
+        });
         true
     }
 
@@ -1241,7 +1287,8 @@ fn fallback_reagents() -> Vec<Reagent> {
         r!("copper_metal","铜片","高能彩蛋","#C9793E","crystal",1.5,0.0,"#000000","抽象演示","打开通风橱。"),
         r!("concentrated_nitric","浓硝酸","高能彩蛋","#E8DCA6","water",1.25,0.0,"#000000","抽象演示","红棕烟雾。"),
         r!("concentrated_sulfuric","浓硫酸","安全彩蛋","#E6D9B8","water",1.4,0.0,"#000000","抽象演示","顺序很重要。"),
-        r!("phenolphthalein","酚酞","指示剂","#F3D9E8","water",1.0,0.0,"#000000","酸碱指示剂","碱性呈紫红。"),
+        r!("phenolphthalein","酚酞","指示剂","#F3D9E8","water",1.0,0.0,"#000000","碱性紫红，酸性或中性无色","遇碱变红，遇酸褪去。"),
+        r!("dilute_acid","稀酸","指示剂","#E8F1F3","water",1.02,0.0,"#000000","抽象酸性显色试剂","让酚酞褪色。"),
         r!("blue_crystal_a","蓝晶前体A","隐藏结局","#2D7CFF","water",1.1,0.12,"#2D7CFF","游戏化代号","等待蓝色。"),
         r!("catalyst_b","特种催化剂B","隐藏结局","#A66BFF","water",1.1,0.1,"#A66BFF","游戏化代号","升温之后。"),
         r!("reducer","还原剂","变色试剂","#E6E0C9","water",1.05,0.0,"#000000","还原","紫色退去。"),
@@ -1276,6 +1323,8 @@ fn fallback_reactions() -> Vec<ReactionDef> {
         r!("sodium","钠块弹跳",["sodium_metal"],"sodium_dance","火花与紫尾迹。"),
         r!("copper_nitric","铜与浓硝酸",["copper_metal","concentrated_nitric"],"copper_nitric","红棕烟雾。"),
         r!("acid_splash","向酸中倒水",["concentrated_sulfuric","water"],"acid_splash","记住安全顺序。"),
+        r!("phenolphthalein_alkali","酚酞遇碱变红",["phenolphthalein","alkali"],"phenolphthalein_color","碱性紫红。"),
+        r!("phenolphthalein_acid","酚酞遇酸褪色",["phenolphthalein","dilute_acid"],"phenolphthalein_color","酸性无色。"),
         r!("hidden_ending","隐藏结局·狱中化学家",["blue_crystal_a","catalyst_b"],"hidden_ending","纯度 99.1%。"),
     ]
 }
@@ -1328,5 +1377,36 @@ mod tests {
         assert!(engine.ventilation);
         assert!(engine.handle_command(&AppCommand::Chemistry(ChemistryCommand::SetTilt(20.0))));
         assert_eq!(engine.tilt_degrees, 20.0);
+    }
+
+    #[test]
+    fn 酚酞可随酸碱切换变红并褪色() {
+        let mut engine = ChemistryEngine::new(None);
+        engine.pour("phenolphthalein", 0.6);
+        engine.pour("alkali", 0.6);
+        assert!(engine.triggered.contains("phenolphthalein_alkali"));
+        assert!(engine.fluid.particles.iter().any(|p| {
+            p.phase == FluidPhase::Water && p.color[0] > 0.9 && p.color[1] < 0.2
+        }));
+        engine.pour("dilute_acid", 0.6);
+        assert!(engine.triggered.contains("phenolphthalein_acid"));
+        assert!(engine.ph < 7.0);
+        assert!(engine.fluid.particles.iter().any(|p| {
+            p.phase == FluidPhase::Water && p.color[1] > 0.8 && p.color[2] > 0.8
+        }));
+        engine.pour("alkali", 0.6);
+        assert!(engine.ph > 7.0);
+    }
+
+    #[test]
+    fn 热冰由投晶种触发且有明确提示() {
+        let mut engine = ChemistryEngine::new(None);
+        engine.pour("sodium_acetate", 0.6);
+        assert!(engine.triggered.contains("hot_ice"));
+        assert!(engine.prompt.as_ref().is_some_and(|p| p.text.contains("投晶种")));
+        let before = engine.temperature_c;
+        engine.seed();
+        assert!(engine.temperature_c > before);
+        assert!(engine.prompt.as_ref().is_some_and(|p| p.title == "晶种已落下"));
     }
 }

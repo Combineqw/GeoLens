@@ -20,6 +20,8 @@
     {"id":"sodium","name":"钠块弹跳","ingredients":["sodium_metal"],"effect":"sodium_dance","prompt":"钠块在水面弹跳，金黄火花拖出紫色尾迹。"},
     {"id":"copper_nitric","name":"铜与浓硝酸","ingredients":["copper_metal","concentrated_nitric"],"effect":"copper_nitric","prompt":"翠绿液体上方升起红棕 NO₂ 烟雾。"},
     {"id":"acid_splash","name":"向酸中倒水","ingredients":["concentrated_sulfuric","water"],"effect":"acid_splash","prompt":"顺序错误会剧烈放热，先记住安全徽章。"},
+    {"id":"phenolphthalein_alkali","name":"酚酞遇碱变红","ingredients":["phenolphthalein","alkali"],"effect":"phenolphthalein_color","prompt":"碱性环境让无色酚酞晕开成紫红色。"},
+    {"id":"phenolphthalein_acid","name":"酚酞遇酸褪色","ingredients":["phenolphthalein","dilute_acid"],"effect":"phenolphthalein_color","prompt":"酸性环境让酚酞回到无色；再加碱还能重新变红。"},
     {"id":"hidden_ending","name":"隐藏结局·狱中化学家","ingredients":["blue_crystal_a","catalyst_b"],"effect":"hidden_ending","prompt":"升温结晶后，纯度悄悄跳到了 99.1%。"}
   ]
 }
