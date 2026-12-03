@@ -37,6 +37,88 @@ pub struct AiReactionSpec {
     pub prompt: String,
 }
 
+/// 物理实验室的三块可切换画板。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicsScene {
+    Prism,
+    GasDischarge,
+    Lorentz,
+}
+
+/// 棱镜材料：n_d 为氦黄线 587.6 nm 折射率，V_d 为阿贝数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrismMaterial {
+    CrownGlass,
+    FlintGlass,
+    Diamond,
+}
+
+/// 稀有气体放电管。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RareGas {
+    Hydrogen,
+    Helium,
+    Neon,
+    Argon,
+    Sodium,
+}
+
+/// 洛伦兹力实验的带电粒子。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicsParticleKind {
+    Electron,
+    Proton,
+    Alpha,
+}
+
+/// 物理实验的统一可执行操作；所有人工控件与未来 MCP 共用。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicsCommand {
+    SetScene(PhysicsScene),
+    SetIncidence(f32),
+    SetPrismMaterial(PrismMaterial),
+    SetGas(RareGas),
+    SetDischargeVoltage(f32),
+    SetMagneticField(f32),
+    SetFieldReversed(bool),
+    SetParticleSpeed(f32),
+    SetParticleKind(PhysicsParticleKind),
+    EmitParticle { x: f32, y: f32, angle_deg: f32 },
+    ClearParticles,
+}
+
+/// 物理实验室实时状态；SI 单位字段供 MCP 直接读取。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhysicsSnapshot {
+    pub scene: PhysicsScene,
+    pub incidence_deg: f32,
+    pub prism_material: PrismMaterial,
+    pub prism_n_d: f32,
+    pub prism_abbe: f32,
+    pub red_deviation_deg: Option<f32>,
+    pub violet_deviation_deg: Option<f32>,
+    pub gas: RareGas,
+    pub discharge_voltage_kv: f32,
+    pub spectrum: Vec<PhysicsSpectralLine>,
+    pub magnetic_field_t: f32,
+    pub field_reversed: bool,
+    pub particle_kind: PhysicsParticleKind,
+    pub particle_speed_mps: f32,
+    pub gyro_radius_m: Option<f32>,
+    pub active_particles: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhysicsSpectralLine {
+    pub wavelength_nm: f32,
+    pub intensity: f32,
+}
+
 /// 全软件统一可执行操作。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +131,7 @@ pub enum AppCommand {
     SetDemo(bool),
     MoveGeometryPoint { index: usize, x: f32, y: f32 },
     Chemistry(ChemistryCommand),
+    Physics(PhysicsCommand),
     InjectReaction(AiReactionSpec),
     /// 预留的引擎顶栏动作，新增学科无需修改 AppCommand。
     EngineAction {
@@ -150,6 +233,8 @@ pub struct AppSnapshot {
     pub darkroom: bool,
     pub quiet: bool,
     pub engines: BTreeMap<String, EngineSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub physics: Option<PhysicsSnapshot>,
     pub recent_reactions: Vec<ReactionRecord>,
     pub thought_prompt: Option<ThoughtPrompt>,
 }

@@ -16,7 +16,7 @@ use egui::{Align, Layout, RichText, Ui, Vec2};
 use geolens_core::Subject;
 
 use crate::anim::request_if_animating;
-use crate::app_bus::{AppCommand, AppSnapshot};
+use crate::app_bus::{AppCommand, AppSnapshot, PhysicsSnapshot};
 use crate::engines::{builtins, ActionSpec, EngineCtx, LabEngine};
 use crate::gpu_lab_renderer::sync_target_format;
 use crate::layout::{Breakpoint, Split};
@@ -123,11 +123,19 @@ impl GeoLensApp {
             .engines
             .iter()
             .find(|engine| engine.subject() == Subject::Chemistry);
+        let physics = self
+            .engines
+            .iter()
+            .find(|engine| engine.subject() == Subject::Physics)
+            .and_then(|engine| {
+                serde_json::from_value::<PhysicsSnapshot>(engine.snapshot().raw.clone()).ok()
+            });
         AppSnapshot {
             active_subject: self.active,
             darkroom: self.theme.mode == crate::theme::Mode::Night,
             quiet: self.quiet,
             engines,
+            physics,
             recent_reactions: chemistry
                 .map(|engine| engine.recent_reactions())
                 .unwrap_or_default(),
@@ -162,6 +170,10 @@ impl GeoLensApp {
                 .unwrap_or(false),
             AppCommand::Chemistry(_) | AppCommand::InjectReaction(_) => self
                 .engine_mut_for(Subject::Chemistry)
+                .map(|engine| engine.handle_command(command))
+                .unwrap_or(false),
+            AppCommand::Physics(_) => self
+                .engine_mut_for(Subject::Physics)
                 .map(|engine| engine.handle_command(command))
                 .unwrap_or(false),
             AppCommand::SetXray(_)
