@@ -131,8 +131,10 @@ fn fs_composite(in: VertexOut) -> @location(0) vec4<f32> {
     let glow_sample = textureSampleLevel(glow_texture, field_sampler, uv, 0.0);
     let field = field_sample.a;
     let weighted_color = field_sample.rgb;
-    let emission = glow_sample.a;
-    let glow = glow_sample.rgb;
+    // 发射/辉光按权重累加后会随粒子重叠无限增大；用 Reinhard 形式压回 0..1，
+    // 保留"弱发射微光、强发射通透"的相对关系，避免 ACES 全饱和成白色。
+    let emission = glow_sample.a / (field + glow_sample.a + 0.0001);
+    let glow = glow_sample.rgb / (vec3<f32>(field) + glow_sample.rgb + vec3<f32>(0.0001));
 
     let base = weighted_color / max(field, 0.0001);
     let inside_cup = select(0.0, 1.0, uv.x > 0.23 && uv.x < 0.77 && uv.y > 0.14 && uv.y < 0.93);

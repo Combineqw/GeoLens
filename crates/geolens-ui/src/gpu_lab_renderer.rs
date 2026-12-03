@@ -2,6 +2,8 @@
 //!
 //! 第一通道只光栅化每颗粒子的局部面片，并以加法混合累积密度、颜色与辉光；
 //! 第二通道双线性采样离屏场，全分辨率绘制玻璃杯壁、等值面与 ACES 色调映射。
+//! 两条管线使用各自独立的 bind group：粒子通道绝不绑定离屏场纹理，
+//! 否则 wgpu 会在同一 usage scope 内同时登记 RESOURCE 与 COLOR_TARGET 并报错。
 //! 所有上传结构仍保持 16 字节对齐，egui 的回调与预乘 alpha 合成接口不变。
 
 use std::sync::Arc;
@@ -89,8 +91,10 @@ struct Pipeline {
     format: wgpu::TextureFormat,
     particle_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    bind_group: wgpu::BindGroup,
+    particle_bind_group_layout: wgpu::BindGroupLayout,
+    composite_bind_group_layout: wgpu::BindGroupLayout,
+    particle_bind_group: wgpu::BindGroup,
+    composite_bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
     particle_buffer: wgpu::Buffer,
     particle_capacity: usize,
@@ -109,67 +113,94 @@ impl Pipeline {
             source: wgpu::ShaderSource::Wgsl(include_str!("lab_shader.wgsl").into()),
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("geolens-lab-bind-layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+        // 粒子通道：只要 uniform 与只读粒子数组，绝不绑定离屏场纹理。
+        let particle_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("geolens-lab-particle-bind-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+                ],
+            });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("geolens-lab-pipeline-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
+        // 合成通道：uniform + 两张离屏场纹理 + 采样器；不绑定粒子数组。
+        let composite_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("geolens-lab-composite-bind-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let particle_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("geolens-lab-particle-pipeline-layout"),
+                bind_group_layouts: &[Some(&particle_bind_group_layout)],
+                immediate_size: 0,
+            });
+        let composite_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("geolens-lab-composite-pipeline-layout"),
+                bind_group_layouts: &[Some(&composite_bind_group_layout)],
+                immediate_size: 0,
+            });
 
         let particle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("geolens-lab-particle-pipeline"),
-            layout: Some(&pipeline_layout),
+            layout: Some(&particle_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_particles"),
@@ -191,7 +222,7 @@ impl Pipeline {
 
         let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("geolens-lab-composite-pipeline"),
-            layout: Some(&pipeline_layout),
+            layout: Some(&composite_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_composite"),
@@ -251,11 +282,16 @@ impl Pipeline {
         });
         let (field_texture, field_view) = create_field_target(device, [1, 1], "field");
         let (glow_texture, glow_view) = create_field_target(device, [1, 1], "glow");
-        let bind_group = Self::make_bind_group(
+        let particle_bind_group = make_particle_bind_group(
             device,
-            &bind_group_layout,
+            &particle_bind_group_layout,
             &uniform_buffer,
             &particle_buffer,
+        );
+        let composite_bind_group = make_composite_bind_group(
+            device,
+            &composite_bind_group_layout,
+            &uniform_buffer,
             &field_view,
             &glow_view,
             &sampler,
@@ -265,8 +301,10 @@ impl Pipeline {
             format,
             particle_pipeline,
             composite_pipeline,
-            bind_group_layout,
-            bind_group,
+            particle_bind_group_layout,
+            composite_bind_group_layout,
+            particle_bind_group,
+            composite_bind_group,
             uniform_buffer,
             particle_buffer,
             particle_capacity: INITIAL_PARTICLE_CAPACITY,
@@ -279,49 +317,20 @@ impl Pipeline {
         }
     }
 
-    fn make_bind_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        uniform_buffer: &wgpu::Buffer,
-        particle_buffer: &wgpu::Buffer,
-        field_view: &wgpu::TextureView,
-        glow_view: &wgpu::TextureView,
-        sampler: &wgpu::Sampler,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("geolens-lab-bind-group"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: particle_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(field_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(glow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        })
-    }
-
-    fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
-        self.bind_group = Self::make_bind_group(
+    fn rebuild_particle_bind_group(&mut self, device: &wgpu::Device) {
+        self.particle_bind_group = make_particle_bind_group(
             device,
-            &self.bind_group_layout,
+            &self.particle_bind_group_layout,
             &self.uniform_buffer,
             &self.particle_buffer,
+        );
+    }
+
+    fn rebuild_composite_bind_group(&mut self, device: &wgpu::Device) {
+        self.composite_bind_group = make_composite_bind_group(
+            device,
+            &self.composite_bind_group_layout,
+            &self.uniform_buffer,
             &self.field_view,
             &self.glow_view,
             &self.sampler,
@@ -339,7 +348,7 @@ impl Pipeline {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.rebuild_bind_group(device);
+        self.rebuild_particle_bind_group(device);
     }
 
     fn resize_field(&mut self, device: &wgpu::Device, size: [u32; 2]) {
@@ -353,8 +362,62 @@ impl Pipeline {
         self.field_view = field_view;
         self.glow_view = glow_view;
         self.field_size = size;
-        self.rebuild_bind_group(device);
+        self.rebuild_composite_bind_group(device);
     }
+}
+
+fn make_particle_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buffer: &wgpu::Buffer,
+    particle_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("geolens-lab-particle-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: particle_buffer.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn make_composite_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buffer: &wgpu::Buffer,
+    field_view: &wgpu::TextureView,
+    glow_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("geolens-lab-composite-bind-group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(field_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(glow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 
 impl CallbackTrait for GpuLabCallback {
@@ -441,7 +504,7 @@ impl CallbackTrait for GpuLabCallback {
         });
         if !self.data.particles.is_empty() {
             pass.set_pipeline(&pipeline.particle_pipeline);
-            pass.set_bind_group(0, &pipeline.bind_group, &[]);
+            pass.set_bind_group(0, &pipeline.particle_bind_group, &[]);
             pass.draw(0..6, 0..self.data.particles.len() as u32);
         }
         drop(pass);
@@ -465,7 +528,7 @@ impl CallbackTrait for GpuLabCallback {
         }
         render_pass.set_viewport(pos.x, pos.y, size.x, size.y, 0.0, 1.0);
         render_pass.set_pipeline(&pipeline.composite_pipeline);
-        render_pass.set_bind_group(0, &pipeline.bind_group, &[]);
+        render_pass.set_bind_group(0, &pipeline.composite_bind_group, &[]);
         render_pass.draw(0..3, 0..1);
     }
 }
@@ -554,5 +617,14 @@ mod tests {
         assert!(shader.contains("fn fs_particles"));
         assert!(shader.contains("fn fs_composite"));
         assert!(!shader.contains("for (var i"));
+    }
+
+    #[test]
+    fn 渲染器拆分粒子与合成两组bind_group() {
+        let source = include_str!("gpu_lab_renderer.rs");
+        assert!(source.contains("make_particle_bind_group"));
+        assert!(source.contains("make_composite_bind_group"));
+        assert!(source.contains("particle_bind_group"));
+        assert!(source.contains("composite_bind_group"));
     }
 }
