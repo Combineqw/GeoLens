@@ -48,6 +48,7 @@ impl GeoLensApp {
         let _ = crate::fonts::install(&cc.egui_ctx);
         let (mcp_tx, mcp_rx) = mpsc::channel();
         let mcp = mcp_server::start(cc.egui_ctx.clone(), mcp_tx.clone());
+        let ai = ai_panel::AiPanel::new(data_dir.clone());
         Self {
             theme: Theme::default(),
             quiet: false,
@@ -57,7 +58,7 @@ impl GeoLensApp {
             mcp_rx,
             mcp_tx,
             mcp,
-            ai: ai_panel::AiPanel::new(),
+            ai,
         }
     }
 

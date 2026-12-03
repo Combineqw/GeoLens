@@ -14,6 +14,7 @@ GeoLens 是一个纯 Rust 编写的跨平台理化实验应用：同一套 `egui
 | 物理暗室 | 三场景共用一套命令入口：棱镜色散（冠冕玻璃/燧石玻璃/金刚石）、稀有气体光谱（氢/氦/氖/氩/钠）、匀强磁场洛伦兹力（电子/质子/α 粒子，可调 B 与初速度） |
 | 本地 MCP | GUI 内监听 `127.0.0.1:38917`，`geolens.exe --mcp` 提供 stdio JSON-RPC 2.0 代理；三个工具覆盖快照、任意命令与自定义反应注入 |
 | 内置 AI | OpenAI 兼容接口，后台线程流式输出；`<think>` / `reasoning_content` 折叠展示；解析结构化指令并支持单条、全部或自动执行；配置区可在线拉取模型列表并缓存 |
+| Android | `crates/geolens-android` 提供 NativeActivity + eframe/wgpu 入口（arm64-v8a，`sensorLandscape`，INTERNET 权限）；由 GitHub Actions 云打包 APK |
 
 化学与物理的 GPU/动画循环都遵循同一原则：只有粒子、辉光或动效仍活跃时才请求下一帧，静置后自动降帧。
 
@@ -43,6 +44,10 @@ GEOLENS_SUBJECT=chemistry GEOLENS_DARK=1 GEOLENS_SIZE=1120x900 \
 ```
 
 `GEOLENS_SUBJECT`、`GEOLENS_DARK`、`GEOLENS_SIZE`、`GEOLENS_CHEM_REAGENTS`、`GEOLENS_CHEM_UV` 等变量详见 `crates/geolens-desktop/src/snapshot.rs`。
+
+### Android APK
+
+安卓入口是独立 workspace，不在桌面 `cargo build` 中。手动触发或推送命中 `crates/geolens-android|geolens-ui|geolens-core` 的变更时，GitHub Actions（`.github/workflows/android-apk.yml`）会在 `ubuntu-latest` 上构建 arm64-v8a APK，并上传为 `geolens-apk-arm64-v8a` 产物。
 
 ## MCP 接入
 
@@ -97,7 +102,7 @@ geolens/
 │   │       ├── gpu_lab_renderer.rs + lab_shader.wgsl
 │   │       ├── theme.rs / fonts.rs / layout.rs / widgets.rs / board.rs
 │   └── geolens-desktop/       # eframe 入口、进度目录、截图自检、--mcp 代理
-│   └── geolens-android/       # 安卓入口骨架（第三阶段，不参与主工程构建）
+│   └── geolens-android/       # 安卓 NativeActivity 入口（独立 workspace，桌面构建不感知）
 └── docs/zhongkao.md           # 几何题型校准资料
 ```
 
@@ -107,5 +112,5 @@ geolens/
 
 - 不设章节树、排行榜与打卡；几何仍以单步、零计时、可随时求助的微关卡呈现。
 - 无账号与云同步；网络仅用于用户主动配置的 AI 接口。
-- 安卓 crate 只是骨架，且被 workspace `exclude`，保证未安装 Android SDK/NDK 时主干构建全绿。
+- 安卓 crate 独立于主 workspace，桌面构建在未安装 Android SDK/NDK 时仍然全绿；APK 由 CI 交叉编译。
 - 当前测试覆盖内核与界面共 82 项；化学/物理的 GPU、命令与快照契约均有回归用例。

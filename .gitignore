@@ -5,6 +5,8 @@
 # 本地开发截图与编译产物
 /shots/
 *.bmp
+*.apk
+crates/geolens-android/target/
 
 # 环境变量与本地密钥
 .env

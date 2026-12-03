@@ -1,0 +1,89 @@
+name: android-apk
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/geolens-android/**"
+      - "crates/geolens-ui/**"
+      - "crates/geolens-core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android-apk.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Build arm64-v8a APK
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Rust with Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache cargo and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/geolens-android -> target"
+
+      - name: Install cargo-apk
+        run: cargo install cargo-apk --locked
+
+      - name: Configure Android NDK and ring toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # ubuntu-latest 预装 Android SDK；优先复用最新 NDK，没有则补装一个固定版本。
+          if ! compgen -G "${ANDROID_HOME}/ndk/*" > /dev/null; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.0.12077973" > /dev/null
+          fi
+
+          NDK_DIR="$(ls -d "${ANDROID_HOME}"/ndk/* | sort -V | tail -n1)"
+          TOOLCHAIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API=26
+
+          {
+            echo "ANDROID_NDK_HOME=${NDK_DIR}"
+            echo "NDK_HOME=${NDK_DIR}"
+            echo "CC_aarch64_linux_android=${TOOLCHAIN}/aarch64-linux-android${API}-clang"
+            echo "AR_aarch64_linux_android=${TOOLCHAIN}/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${TOOLCHAIN}/aarch64-linux-android${API}-clang"
+          } >> "$GITHUB_ENV"
+
+          echo "${TOOLCHAIN}" >> "$GITHUB_PATH"
+          echo "使用 NDK：${NDK_DIR}"
+
+      - name: Build release APK
+        run: cargo apk build --release --manifest-path crates/geolens-android/Cargo.toml
+
+      - name: Locate APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          find . -name "*.apk" -not -path "./target/*" -o -name "*.apk" -path "*apk*" | sort
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: geolens-apk-arm64-v8a
+          path: |
+            crates/geolens-android/target/**/apk/*.apk
+            target/**/apk/*.apk
+          if-no-files-found: error
+          retention-days: 30

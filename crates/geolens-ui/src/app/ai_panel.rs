@@ -65,16 +65,31 @@ impl Default for AiConfig {
 }
 
 impl AiConfig {
-    fn load() -> Self {
-        fs::read_to_string(CONFIG_FILE)
+    fn load(path: &std::path::Path) -> Self {
+        fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default()
     }
 
-    fn save(&self) -> std::io::Result<()> {
-        let path = PathBuf::from(CONFIG_FILE);
+    fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
         fs::write(path, serde_json::to_string_pretty(self).unwrap_or_default())
+    }
+}
+
+/// 桌面端继续写在当前目录；安卓写入 `AndroidApp::internal_data_path()`，
+/// 避免只读工作目录导致配置保存失败。
+fn ai_config_path(data_dir: Option<PathBuf>) -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        data_dir
+            .map(|dir| dir.join(CONFIG_FILE))
+            .unwrap_or_else(|| PathBuf::from(CONFIG_FILE))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = data_dir;
+        PathBuf::from(CONFIG_FILE)
     }
 }
 
@@ -104,6 +119,7 @@ enum ModelEvent {
 pub(super) struct AiPanel {
     pub(super) open: bool,
     config: AiConfig,
+    config_path: PathBuf,
     config_open: bool,
     input: String,
     messages: Vec<ChatMessage>,
@@ -117,10 +133,12 @@ pub(super) struct AiPanel {
 }
 
 impl AiPanel {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(data_dir: Option<PathBuf>) -> Self {
+        let config_path = ai_config_path(data_dir);
         Self {
             open: false,
-            config: AiConfig::load(),
+            config: AiConfig::load(&config_path),
+            config_path,
             config_open: false,
             input: String::new(),
             messages: Vec::new(),
@@ -333,7 +351,7 @@ impl AiPanel {
                     if let Some(model) = picked {
                         self.config.model = model;
                         self.model_error = None;
-                        self.status = Some(match self.config.save() {
+                        self.status = Some(match self.config.save(&self.config_path) {
                             Ok(()) => "模型已选择并保存".into(),
                             Err(error) => format!("模型选择保存失败：{error}"),
                         });
@@ -369,7 +387,7 @@ impl AiPanel {
                         )
                         .clicked()
                     {
-                        self.status = Some(match self.config.save() {
+                        self.status = Some(match self.config.save(&self.config_path) {
                             Ok(()) => "配置已保存到 geolens_ai.local.json".into(),
                             Err(error) => format!("配置保存失败：{error}"),
                         });
@@ -431,7 +449,7 @@ impl AiPanel {
                     }
                 }
                 self.config.cached_models = models.clone();
-                let _ = self.config.save();
+                let _ = self.config.save(&self.config_path);
                 self.status = Some(format!("已获取 {} 个模型", models.len()));
                 self.model_error = None;
                 ctx.request_repaint();
@@ -566,7 +584,7 @@ impl AiPanel {
             self.status = Some("请先填写 Base URL 与 Model".into());
             return;
         }
-        let _ = self.config.save();
+        let _ = self.config.save(&self.config_path);
         self.input.clear();
         self.pending.clear();
         self.status = None;
@@ -1122,6 +1140,12 @@ mod tests {
         .unwrap();
         assert!(config.cached_models.is_empty());
         assert!(!config.auto_execute);
+    }
+
+    #[test]
+    fn 桌面配置路径保持当前目录() {
+        let path = ai_config_path(Some(PathBuf::from("C:/android-files")));
+        assert_eq!(path, PathBuf::from(CONFIG_FILE));
     }
 
     #[test]

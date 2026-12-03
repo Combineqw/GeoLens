@@ -1,22 +1,16 @@
-//! 极简本地 MCP 桥：GUI 内监听 `127.0.0.1`，`--mcp` 进程把 stdin/stdout 代理到它。
+//! 极简本地 MCP 桥：桌面 GUI 内监听 `127.0.0.1`，`--mcp` 进程把 stdin/stdout 代理到它。
 //!
 //! 协议为逐行 JSON-RPC 2.0（MCP stdio 传输）。快照必须回到 UI 线程生成，
 //! 因此通过 [`SnapshotRequest`] 回环；命令直接走 `app_bus` 的 mpsc 通道，
 //! 任何网络 I/O 都在独立线程，绝不阻塞渲染线程。
+//!
+//! 安卓端不监听任何本地端口：`android_main` 只需要 UI，MCP 属于桌面调试能力。
+//! 所有 socket/stdio 实现都用 `cfg(not(target_os = "android"))` 隔离，
+//! 安卓侧只保留无副作用的空实现，保证零警告。
 
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, Sender};
 
-use serde_json::{json, Value};
-
-use crate::app_bus::{AiReactionSpec, AppCommand};
-
-/// 只绑定回环地址，外部网络不可达。
-pub(super) const MCP_BIND: &str = "127.0.0.1:38917";
-const MAX_LINE_BYTES: usize = 1_048_576;
+use crate::app_bus::AppCommand;
 
 pub(super) struct SnapshotRequest {
     pub reply: Sender<String>,
@@ -38,7 +32,33 @@ impl McpServer {
     }
 }
 
-pub(super) fn start(ctx: egui::Context, command_tx: Sender<AppCommand>) -> McpServer {
+// ---------------------------------------------------------------- 桌面实现
+
+#[cfg(not(target_os = "android"))]
+use std::io::{BufRead, BufReader, BufWriter, Write};
+#[cfg(not(target_os = "android"))]
+use std::net::{TcpListener, TcpStream};
+#[cfg(not(target_os = "android"))]
+use std::sync::mpsc::{self, Sender as DesktopSender};
+#[cfg(not(target_os = "android"))]
+use std::thread;
+#[cfg(not(target_os = "android"))]
+use std::time::Duration;
+
+#[cfg(not(target_os = "android"))]
+use serde_json::{json, Value};
+
+#[cfg(not(target_os = "android"))]
+use crate::app_bus::AiReactionSpec;
+
+/// 只绑定回环地址，外部网络不可达。
+#[cfg(not(target_os = "android"))]
+pub(super) const MCP_BIND: &str = "127.0.0.1:38917";
+#[cfg(not(target_os = "android"))]
+const MAX_LINE_BYTES: usize = 1_048_576;
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn start(ctx: egui::Context, command_tx: DesktopSender<AppCommand>) -> McpServer {
     let (snapshot_tx, snapshot_rx) = mpsc::channel::<SnapshotRequest>();
     let listener = match TcpListener::bind(MCP_BIND) {
         Ok(listener) => listener,
@@ -70,11 +90,12 @@ pub(super) fn start(ctx: egui::Context, command_tx: Sender<AppCommand>) -> McpSe
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn serve_client(
     stream: TcpStream,
     ctx: egui::Context,
-    command_tx: Sender<AppCommand>,
-    snapshot_tx: Sender<SnapshotRequest>,
+    command_tx: DesktopSender<AppCommand>,
+    snapshot_tx: DesktopSender<SnapshotRequest>,
 ) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
     let reader_stream = stream.try_clone()?;
@@ -144,11 +165,12 @@ fn serve_client(
     Ok(())
 }
 
+#[cfg(not(target_os = "android"))]
 fn call_tool(
     request: &Value,
     ctx: &egui::Context,
-    command_tx: &Sender<AppCommand>,
-    snapshot_tx: &Sender<SnapshotRequest>,
+    command_tx: &DesktopSender<AppCommand>,
+    snapshot_tx: &DesktopSender<SnapshotRequest>,
 ) -> Result<Value, (i64, String)> {
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
     let name = params
@@ -193,6 +215,7 @@ fn call_tool(
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn parse_reaction(arguments: &Value) -> Result<AiReactionSpec, (i64, String)> {
     let name = arguments
         .get("name")
@@ -235,6 +258,7 @@ fn parse_reaction(arguments: &Value) -> Result<AiReactionSpec, (i64, String)> {
     })
 }
 
+#[cfg(not(target_os = "android"))]
 fn tool_result(text: String) -> Value {
     json!({
         "content": [{ "type": "text", "text": text }],
@@ -242,6 +266,7 @@ fn tool_result(text: String) -> Value {
     })
 }
 
+#[cfg(not(target_os = "android"))]
 fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -289,10 +314,12 @@ fn tool_definitions() -> Vec<Value> {
     ]
 }
 
+#[cfg(not(target_os = "android"))]
 fn ok_response(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
+#[cfg(not(target_os = "android"))]
 fn error_response(id: Value, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -301,6 +328,7 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
+#[cfg(not(target_os = "android"))]
 fn write_message(writer: &mut BufWriter<TcpStream>, value: &Value) -> std::io::Result<()> {
     serde_json::to_writer(&mut *writer, value)?;
     writer.write_all(b"\n")?;
@@ -308,6 +336,7 @@ fn write_message(writer: &mut BufWriter<TcpStream>, value: &Value) -> std::io::R
 }
 
 /// `geolens.exe --mcp`：把 MCP stdio 逐行转发到已运行的 GUI 本地桥。
+#[cfg(not(target_os = "android"))]
 pub(super) fn run_stdio_proxy() {
     let mut stream = None;
     for _ in 0..30 {
@@ -372,9 +401,22 @@ pub(super) fn run_stdio_proxy() {
     thread::sleep(Duration::from_millis(250));
 }
 
-#[cfg(test)]
+// ---------------------------------------------------------------- 安卓空实现
+
+/// 安卓不监听本地端口：返回一个永远没有请求的桥。
+#[cfg(target_os = "android")]
+pub(super) fn start(_ctx: egui::Context, _command_tx: Sender<AppCommand>) -> McpServer {
+    McpServer { snapshot_rx: None }
+}
+
+/// 安卓没有 `--mcp` stdio 入口。
+#[cfg(target_os = "android")]
+pub(super) fn run_stdio_proxy() {}
+
+#[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn mcp_暴露三个核心工具() {

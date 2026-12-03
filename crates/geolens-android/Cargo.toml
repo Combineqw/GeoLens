@@ -1,19 +1,44 @@
 [package]
 name = "geolens-android"
-description = "GeoLens 安卓入口（第三阶段实现，当前为骨架，不参与主工程构建）"
+description = "GeoLens 安卓入口（NativeActivity + eframe/wgpu，arm64-v8a）"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 publish = false
 
-# 独立 workspace：主工程把它 exclude 掉了，单独构建时不要把 workspace 继承过来。
+# 独立 workspace：主工程把它 exclude 掉，桌面构建永远不会碰到它。
 [workspace]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# 第三阶段才会真正用到的依赖，先写好版本，避免到时候再查一遍。
 [dependencies]
 geolens-core = { path = "../geolens-core" }
 geolens-ui = { path = "../geolens-ui" }
+# 独立 workspace 不能继承 workspace.dependencies，这里显式锁定与主工程一致的版本。
+egui = "0.37"
+eframe = { version = "0.37", default-features = false, features = [
+    "clipboard", "default_fonts", "links", "system_fonts", "wgpu",
+    "android-native-activity",
+] }
+# AndroidApp 由 winit 的 native-activity 后端提供，版本必须与 eframe 依赖一致。
+winit = { version = "0.30", features = ["android-native-activity"] }
+
+[package.metadata.android]
+package = "io.github.combineqw.geolens"
+apk_name = "GeoLens"
+version_code = 1
+version_name = "0.1.0"
+min_sdk_version = 26
+target_sdk_version = 34
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.application]
+label = "GeoLens"
+
+[[package.metadata.android.permission]]
+name = "android.permission.INTERNET"
+
+[package.metadata.android.screen]
+orientation = "sensorLandscape"

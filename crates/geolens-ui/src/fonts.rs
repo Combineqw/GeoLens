@@ -13,7 +13,7 @@
 //! 字体文件由 `build.rs` 探测后决定是否内嵌：缺少资源时仍可编译运行，
 //! 自动退回系统字体（`system_candidate`）。
 
-#[cfg(not(has_embed_cjk))]
+#[cfg(any(target_os = "android", not(has_embed_cjk)))]
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -51,28 +51,46 @@ pub fn install(ctx: &egui::Context) -> FontReport {
         defs.font_data.insert(key.to_owned(), Arc::new(data));
     };
 
-    #[cfg(has_embed_cjk)]
-    {
-        add(&mut defs, FAMILY_TEXT, TEXT_BYTES.to_vec(), 0);
-        add(&mut defs, FAMILY_STRONG, STRONG_BYTES.to_vec(), 0);
-        report.source = "vivo Sans（SIL OFL）".into();
-        report.embedded = true;
-    }
+    let mut loaded = false;
 
-    #[cfg(not(has_embed_cjk))]
+    // 安卓真机的系统 CJK 字体覆盖通常比内置字体更广，优先使用；
+    // 路径不存在（模拟器 / 定制 ROM）时回落到内置 vivo Sans。
+    #[cfg(target_os = "android")]
     {
         if let Some((path, index)) = system_candidate() {
             if let Ok(bytes) = std::fs::read(&path) {
                 add(&mut defs, FAMILY_TEXT, bytes, index);
                 report.source = format!("系统字体 {}", path.display());
                 report.embedded = true;
+                loaded = true;
             }
-        }
-        if !report.embedded {
-            report.source = "未找到中文字体：中文可能显示为方块".into();
         }
     }
 
+    #[cfg(has_embed_cjk)]
+    if !loaded {
+        add(&mut defs, FAMILY_TEXT, TEXT_BYTES.to_vec(), 0);
+        add(&mut defs, FAMILY_STRONG, STRONG_BYTES.to_vec(), 0);
+        report.source = "vivo Sans（SIL OFL）".into();
+        report.embedded = true;
+        loaded = true;
+    }
+
+    #[cfg(not(has_embed_cjk))]
+    if !loaded {
+        if let Some((path, index)) = system_candidate() {
+            if let Ok(bytes) = std::fs::read(&path) {
+                add(&mut defs, FAMILY_TEXT, bytes, index);
+                report.source = format!("系统字体 {}", path.display());
+                report.embedded = true;
+                loaded = true;
+            }
+        }
+    }
+
+    if !loaded {
+        report.source = "未找到中文字体：中文可能显示为方块".into();
+    }
     // 中文字体放在**最前面**：egui 按顺序逐字回退，
     // 生僻符号会自动回落到默认字体，两边都不缺字。
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
@@ -90,6 +108,12 @@ pub fn install(ctx: &egui::Context) -> FontReport {
             .entry(strong_family())
             .or_default()
             .insert(0, FAMILY_STRONG.to_owned());
+    } else if defs.font_data.contains_key(FAMILY_TEXT) {
+        // 安卓系统字体只有一个字重：把强调 family 指向同一份数据，避免标题变成方块。
+        defs.families
+            .entry(strong_family())
+            .or_default()
+            .insert(0, FAMILY_TEXT.to_owned());
     }
 
     ctx.set_fonts(defs);
@@ -105,18 +129,20 @@ pub fn strong_font(size: f32) -> egui::FontId {
     egui::FontId::new(size, strong_family())
 }
 
-/// 系统字体候选（内置字体缺失时的兜底）。
-#[cfg(not(has_embed_cjk))]
+/// 系统字体候选（内置字体缺失或安卓优先扫描时的兜底）。
+#[cfg(any(target_os = "android", not(has_embed_cjk)))]
 fn system_candidate() -> Option<(PathBuf, u32)> {
-    // windows: 微软雅黑 -> 等线 -> 黑体；android: Noto Sans CJK（ttc，取第 0 面）
+    // 安卓：优先 SC 专用字面，再退 CJK TTC / Droid 兜底；桌面：微软雅黑 -> 等线 -> 黑体。
     let candidates: &[(&str, u32)] = &[
+        ("/system/fonts/NotoSansSC-Regular.otf", 0),
+        ("/system/fonts/NotoSansCJKsc-Regular.otf", 0),
+        ("/system/fonts/NotoSansCJK-Regular.ttc", 0),
+        ("/system/fonts/DroidSansFallbackFull.ttf", 0),
+        ("/system/fonts/DroidSansFallback.ttf", 0),
         ("C:/Windows/Fonts/msyh.ttc", 0),
         ("C:/Windows/Fonts/msyhbd.ttc", 0),
         ("C:/Windows/Fonts/Deng.ttf", 0),
         ("C:/Windows/Fonts/simhei.ttf", 0),
-        ("/system/fonts/NotoSansCJK-Regular.ttc", 0),
-        ("/system/fonts/NotoSansSC-Regular.otf", 0),
-        ("/system/fonts/DroidSansFallback.ttf", 0),
     ];
     candidates
         .iter()
