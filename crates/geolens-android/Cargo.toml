@@ -28,7 +28,6 @@ winit = { version = "0.30", features = ["android-native-activity"] }
 [package.metadata.android]
 package = "io.github.combineqw.geolens"
 apk_name = "GeoLens"
-version_code = 1
 build_targets = ["aarch64-linux-android"]
 
 [package.metadata.android.sdk]
