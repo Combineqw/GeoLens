@@ -69,6 +69,19 @@ jobs:
           echo "${TOOLCHAIN}" >> "$GITHUB_PATH"
           echo "使用 NDK：${NDK_DIR}"
 
+      - name: Generate release keystore and configure signing
+        run: |
+          KEYSTORE_PATH="${RUNNER_TEMP}/geolens-release.keystore"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE_PATH" \
+            -storetype PKCS12 \
+            -alias geolens \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "geolens-ci-pass" \
+            -keypass "geolens-ci-pass" \
+            -dname "CN=GeoLens, OU=Dev, O=Combineqw, L=Dongguan, ST=GD, C=CN"
+          printf '\n[package.metadata.android.signing.release]\npath = "%s"\nkeystore_password = "geolens-ci-pass"\n' "$KEYSTORE_PATH" >> crates/geolens-android/Cargo.toml
+
       - name: Build release APK
         run: cargo apk build --release --manifest-path crates/geolens-android/Cargo.toml
 
