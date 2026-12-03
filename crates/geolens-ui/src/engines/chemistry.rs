@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, RichText, ScrollArea, Sense,
-    Stroke, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, FontId, Layout, Painter, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use serde::Deserialize;
 
@@ -74,6 +74,12 @@ struct HoldState {
     last_emit: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShelfView {
+    Category,
+    Recipe,
+}
+
 pub struct ChemistryEngine {
     fluid: FluidSim,
     reagents: Vec<Reagent>,
@@ -109,6 +115,10 @@ pub struct ChemistryEngine {
     spawn_accumulator: f32,
     shake_until: f64,
     chameleon_at: Option<f64>,
+    shelf_view: ShelfView,
+    reagent_category: usize,
+    reagent_filter: String,
+    expanded_recipe: Option<String>,
 }
 
 impl ChemistryEngine {
@@ -155,6 +165,10 @@ impl ChemistryEngine {
             spawn_accumulator: 0.0,
             shake_until: 0.0,
             chameleon_at: None,
+            shelf_view: ShelfView::Category,
+            reagent_category: 0,
+            reagent_filter: String::new(),
+            expanded_recipe: None,
         }
     }
 
@@ -736,6 +750,213 @@ impl ChemistryEngine {
     }
 }
 
+impl ChemistryEngine {
+    fn render_tools(&mut self, ui: &mut Ui, pal: &crate::theme::Palette) {
+        let temperature = if self.heating {
+            2
+        } else if self.ice_bath {
+            1
+        } else {
+            0
+        };
+        if let Some(index) = segmented_control(ui, &["常温", "冰浴", "加热"], temperature, pal) {
+            self.push_command(ChemistryCommand::SetTemperature(match index {
+                1 => 4.0,
+                2 => 95.0,
+                _ => 22.0,
+            }));
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if widgets::pill_button(ui, "紫外灯", self.uv_on, pal).clicked() {
+                self.push_command(ChemistryCommand::SetUv {
+                    x: self.uv_pos[0],
+                    y: self.uv_pos[1],
+                    on: !self.uv_on,
+                });
+            }
+            if widgets::pill_button(ui, "通风橱", self.ventilation, pal).clicked() {
+                self.push_command(ChemistryCommand::SetVentilation(!self.ventilation));
+            }
+        });
+        ui.add_space(8.0);
+        let width = ((ui.available_width() - 18.0) / 4.0).max(52.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if compact_action(ui, "搅拌", self.stirring, pal, width) {
+                self.push_command(ChemistryCommand::SetStirring(!self.stirring));
+            }
+            if compact_action(ui, "摇一摇", false, pal, width) {
+                self.push_command(ChemistryCommand::Shake);
+            }
+            if compact_action(ui, "投晶种", false, pal, width) {
+                self.push_command(ChemistryCommand::Seed);
+            }
+            if compact_action(ui, "过滤", false, pal, width) {
+                self.push_command(ChemistryCommand::Filter);
+            }
+        });
+    }
+
+    fn render_category_shelf(&mut self, ui: &mut Ui, pal: &crate::theme::Palette) {
+        let categories = ["酸碱基础", "金属与盐", "暗室光影", "特种彩蛋"];
+        if let Some(index) = segmented_control(ui, &categories, self.reagent_category.min(3), pal) {
+            self.reagent_category = index;
+        }
+        ui.add_space(7.0);
+        egui::Frame::new()
+            .fill(pal.canvas)
+            .stroke(Stroke::new(1.0, pal.hairline))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(egui::Margin {
+                left: 9,
+                right: 9,
+                top: 5,
+                bottom: 5,
+            })
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.reagent_filter)
+                        .hint_text("筛选试剂…")
+                        .font(FontId::proportional(12.0))
+                        .frame(egui::Frame::NONE)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        ui.add_space(8.0);
+
+        let filter = self.reagent_filter.trim().to_lowercase();
+        let visible: Vec<Reagent> = self
+            .reagents
+            .iter()
+            .filter(|reagent| {
+                reagent_group(&reagent.id, &reagent.category) == self.reagent_category
+                    && (filter.is_empty()
+                        || reagent.name.to_lowercase().contains(&filter)
+                        || reagent.category.to_lowercase().contains(&filter)
+                        || reagent.id.contains(&filter))
+            })
+            .cloned()
+            .collect();
+        if visible.is_empty() {
+            ui.label(RichText::new("没有匹配的试剂").size(11.5).color(pal.text_dim));
+            return;
+        }
+
+        let highlighted: BTreeSet<String> = self
+            .expanded_recipe
+            .as_ref()
+            .and_then(|id| self.reactions.iter().find(|reaction| &reaction.id == id))
+            .map(|reaction| reaction.ingredients.iter().cloned().collect())
+            .unwrap_or_default();
+        let hold = self.hold.clone();
+        let mut any_down = false;
+        let mut pour: Option<(String, f32, f64, bool)> = None;
+        let width = ((ui.available_width() - 8.0) / 2.0).max(88.0);
+        for row in visible.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for reagent in row {
+                    let response = reagent_chip(ui, reagent, width, pal, highlighted.contains(&reagent.id));
+                    if response.contains_pointer() && ui.input(|i| i.pointer.primary_down()) {
+                        any_down = true;
+                        let now = ui.input(|i| i.time);
+                        if let Some(existing) = hold.as_ref().filter(|h| h.reagent == reagent.id) {
+                            if now - existing.last_emit > 0.18 {
+                                pour = Some((reagent.id.clone(), 0.18, now, false));
+                            }
+                        } else {
+                            pour = Some((reagent.id.clone(), 0.28, now, true));
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if let Some((id, amount, now, new_hold)) = pour {
+            self.hold = Some(HoldState {
+                reagent: id.clone(),
+                started: if new_hold {
+                    now
+                } else {
+                    self.hold.as_ref().map(|h| h.started).unwrap_or(now)
+                },
+                last_emit: now,
+            });
+            self.push_command(ChemistryCommand::Pour { reagent: id, amount });
+        }
+        if !any_down {
+            self.hold = None;
+        }
+    }
+
+    fn render_recipe_shelf(&mut self, ui: &mut Ui, pal: &crate::theme::Palette) {
+        let reactions = self.reactions.clone();
+        let groups = ["冷光荧光", "结晶沉淀", "变色振荡", "高能彩蛋"];
+        let mut pours = Vec::new();
+        for (index, group) in groups.iter().enumerate() {
+            let items: Vec<&ReactionDef> = reactions
+                .iter()
+                .filter(|reaction| reaction_group(&reaction.id, &reaction.effect) == index)
+                .collect();
+            let header = format!("{} · {}", group, items.len());
+            egui::CollapsingHeader::new(RichText::new(header).size(12.5).color(pal.text))
+                .id_salt(("recipe-group", index))
+                .default_open(index == 0)
+                .show(ui, |ui| {
+                    for reaction in items {
+                        let open = self.expanded_recipe.as_deref() == Some(reaction.id.as_str());
+                        let response = ui.add(
+                            egui::Button::new(
+                                RichText::new(format!(
+                                    "{}  {}",
+                                    reaction.name,
+                                    effect_tag(&reaction.effect)
+                                ))
+                                .size(11.5)
+                                .color(if open { pal.text } else { pal.text_dim }),
+                            )
+                            .frame(false)
+                            .min_size(Vec2::new(ui.available_width(), 24.0)),
+                        );
+                        if response.clicked() {
+                            self.expanded_recipe = if open {
+                                None
+                            } else {
+                                Some(reaction.id.clone())
+                            };
+                        }
+                        if open {
+                            ui.label(
+                                RichText::new(recipe_hint(&reaction.id, &reaction.effect))
+                                    .size(10.8)
+                                    .color(pal.text_dim),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for id in &reaction.ingredients {
+                                    if let Some(reagent) = self.reagent(id) {
+                                        if mini_pour_chip(ui, &reagent, pal) {
+                                            pours.push(ChemistryCommand::Pour {
+                                                reagent: id.clone(),
+                                                amount: 0.6,
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+                    }
+                });
+            ui.add_space(4.0);
+        }
+        for command in pours {
+            self.push_command(command);
+        }
+    }
+}
+
 impl LabEngine for ChemistryEngine {
     fn subject(&self) -> Subject {
         Subject::Chemistry
@@ -857,6 +1078,17 @@ impl LabEngine for ChemistryEngine {
             draw_handcuffs(&painter, rect, self.time, self.hidden_at.unwrap_or(self.time), cx.quiet, cx.pal);
         }
         draw_beaker_scale(&painter, rect, cx.pal);
+        let wash_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 54.0, rect.bottom() - 30.0),
+            Vec2::new(44.0, 22.0),
+        );
+        let wash = ui.put(
+            wash_rect,
+            egui::Button::new(RichText::new("洗杯").size(10.5).color(cx.pal.text_dim)).frame(false),
+        );
+        if wash.clicked() {
+            self.push_command(ChemistryCommand::Clean);
+        }
         if self.uv_on {
             draw_uv_lamp(&painter, rect, self.uv_pos, cx.pal);
         }
@@ -868,27 +1100,43 @@ impl LabEngine for ChemistryEngine {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_max_width(cx.bp.text_width(ui.available_width()));
-                ui.label(
-                    RichText::new("化学魔药台")
-                        .size(20.0)
-                        .color(pal.text)
-                        .family(crate::fonts::strong_family()),
-                );
-                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("化学魔药台")
+                            .size(20.0)
+                            .color(pal.text)
+                            .family(crate::fonts::strong_family()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if self.quality <= LOW_PARTICLES {
+                            "画质 · 省电".to_string()
+                        } else {
+                            format!("画质 · {}", self.quality)
+                        };
+                        if widgets::pill_button(ui, &label, false, &pal).clicked() {
+                            self.push_command(ChemistryCommand::SetQuality(if self.quality <= LOW_PARTICLES {
+                                DEFAULT_PARTICLES
+                            } else {
+                                LOW_PARTICLES
+                            }));
+                        }
+                    });
+                });
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new("倾倒、倾斜、搅拌，再观察颜色与光如何移动。")
-                        .size(13.5)
+                        .size(13.0)
                         .color(pal.text_dim),
                 );
-                ui.add_space(12.0);
+                ui.add_space(11.0);
 
                 if let Some(prompt) = &self.prompt {
                     widgets::gentle_note(ui, &format!("{} · {}", prompt.title, prompt.text), &pal);
-                    ui.add_space(10.0);
+                    ui.add_space(9.0);
                 }
                 if let Some(badge) = &self.safety_badge {
                     widgets::gentle_note(ui, badge, &pal);
-                    ui.add_space(10.0);
+                    ui.add_space(9.0);
                 }
 
                 let readings = self.live_readouts();
@@ -896,92 +1144,30 @@ impl LabEngine for ChemistryEngine {
                 widgets::readout_card(ui, "实时状态", "每次操作都会改变体系", &readings, banner.as_ref(), &pal);
                 ui.add_space(12.0);
 
-                ui.label(RichText::new("实验工具").size(14.0).color(pal.text).family(crate::fonts::strong_family()));
+                section_label(ui, "实验工具", &pal);
                 ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    tool_button(ui, "加热", self.heating, &pal, ChemistryCommand::SetTemperature(95.0), &mut self.pending_commands);
-                    tool_button(ui, "冰浴", self.ice_bath, &pal, ChemistryCommand::SetTemperature(4.0), &mut self.pending_commands);
-                    tool_button(ui, "常温", false, &pal, ChemistryCommand::SetTemperature(22.0), &mut self.pending_commands);
-                    tool_button(ui, "搅拌", self.stirring, &pal, ChemistryCommand::SetStirring(!self.stirring), &mut self.pending_commands);
-                    tool_button(ui, "通风橱", self.ventilation, &pal, ChemistryCommand::SetVentilation(!self.ventilation), &mut self.pending_commands);
-                    tool_button(ui, "紫外", self.uv_on, &pal, ChemistryCommand::SetUv { x: self.uv_pos[0], y: self.uv_pos[1], on: !self.uv_on }, &mut self.pending_commands);
-                    tool_button(ui, "投晶种", false, &pal, ChemistryCommand::Seed, &mut self.pending_commands);
-                    tool_button(ui, "摇一摇", false, &pal, ChemistryCommand::Shake, &mut self.pending_commands);
-                    tool_button(ui, "过滤", false, &pal, ChemistryCommand::Filter, &mut self.pending_commands);
-                    tool_button(ui, "洗杯", false, &pal, ChemistryCommand::Clean, &mut self.pending_commands);
-                });
+                self.render_tools(ui, &pal);
 
-                ui.add_space(10.0);
+                ui.add_space(9.0);
                 let mut tilt = self.tilt_degrees;
                 if ui.add(egui::Slider::new(&mut tilt, -38.0..=38.0).text("烧杯倾斜")).changed() {
                     self.push_command(ChemistryCommand::SetTilt(tilt));
                 }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let quality_label = format!(
-                        "画质：{} · {} 粒子",
-                        if self.quality <= LOW_PARTICLES { "省电" } else { "细腻" },
-                        self.fluid.particles.len()
-                    );
-                    if widgets::soft_button(ui, &quality_label, &pal).clicked() {
-                        self.push_command(ChemistryCommand::SetQuality(if self.quality <= LOW_PARTICLES { DEFAULT_PARTICLES } else { LOW_PARTICLES }));
-                    }
-                });
 
                 ui.add_space(14.0);
-                ui.label(RichText::new("试剂架").size(14.0).color(pal.text).family(crate::fonts::strong_family()));
+                section_label(ui, "试剂架", &pal);
                 ui.add_space(6.0);
-                let mut categories: Vec<String> = Vec::new();
-                for reagent in &self.reagents {
-                    if !categories.contains(&reagent.category) {
-                        categories.push(reagent.category.clone());
-                    }
+                let view = match self.shelf_view {
+                    ShelfView::Category => 0,
+                    ShelfView::Recipe => 1,
+                };
+                if let Some(index) = segmented_control(ui, &["按类取药", "配方速览"], view, &pal) {
+                    self.shelf_view = if index == 0 { ShelfView::Category } else { ShelfView::Recipe };
                 }
-                let mut any_down = false;
-                for category in categories {
-                    ui.label(RichText::new(&category).size(11.5).color(pal.text_dim));
-                    let hold = self.hold.clone();
-                    let mut pour: Option<(String, f32, f64, bool)> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for i in 0..self.reagents.len() {
-                            if self.reagents[i].category != category {
-                                continue;
-                            }
-                            let reagent = self.reagents[i].clone();
-                            let color = parse_hex(&reagent.color);
-                            let fill = Color32::from_rgba_unmultiplied((color[0] * 255.0) as u8, (color[1] * 255.0) as u8, (color[2] * 255.0) as u8, 46);
-                            let response = ui.add(
-                                egui::Button::new(RichText::new(&reagent.name).size(12.5).color(pal.text))
-                                    .fill(fill)
-                                    .stroke(egui::Stroke::new(1.0, pal.hairline))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .min_size(Vec2::new(112.0, 34.0)),
-                            );
-                            if response.contains_pointer() && ui.input(|i| i.pointer.primary_down()) {
-                                any_down = true;
-                                let now = ui.input(|i| i.time);
-                                if let Some(existing) = hold.as_ref().filter(|h| h.reagent == reagent.id) {
-                                    if now - existing.last_emit > 0.18 {
-                                        pour = Some((reagent.id.clone(), 0.18, now, false));
-                                    }
-                                } else {
-                                    pour = Some((reagent.id.clone(), 0.28, now, true));
-                                }
-                            }
-                        }
-                    });
-                    if let Some((id, amount, now, new_hold)) = pour {
-                        self.hold = Some(HoldState {
-                            reagent: id.clone(),
-                            started: if new_hold { now } else { self.hold.as_ref().map(|h| h.started).unwrap_or(now) },
-                            last_emit: now,
-                        });
-                        self.push_command(ChemistryCommand::Pour { reagent: id, amount });
-                    }
-                    ui.add_space(7.0);
-                }
-                if !any_down {
-                    self.hold = None;
+                ui.add_space(8.0);
+                match self.shelf_view {
+                    ShelfView::Category => self.render_category_shelf(ui, &pal),
+                    ShelfView::Recipe => self.render_recipe_shelf(ui, &pal),
                 }
 
                 if self.hidden_unlocked {
@@ -1062,16 +1248,288 @@ impl LabEngine for ChemistryEngine {
     }
 }
 
-fn tool_button(
+fn section_label(ui: &mut Ui, text: &str, pal: &crate::theme::Palette) {
+    ui.label(
+        RichText::new(text)
+            .size(13.5)
+            .color(pal.text)
+            .family(crate::fonts::strong_family()),
+    );
+}
+
+/// 极简分段开关：整条圆角底槽 + 选中段浅色填充，返回被点击的段号。
+fn segmented_control(
+    ui: &mut Ui,
+    labels: &[&str],
+    selected: usize,
+    pal: &crate::theme::Palette,
+) -> Option<usize> {
+    if labels.is_empty() {
+        return None;
+    }
+    let width = ui.available_width().max(120.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(9), pal.canvas);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0, pal.hairline),
+        StrokeKind::Inside,
+    );
+    let segment_width = rect.width() / labels.len() as f32;
+    let selected = selected.min(labels.len() - 1);
+    for (index, label) in labels.iter().enumerate() {
+        let segment = Rect::from_min_size(
+            Pos2::new(rect.left() + index as f32 * segment_width, rect.top()),
+            Vec2::new(segment_width, rect.height()),
+        );
+        if index == selected {
+            let inner = segment.shrink2(Vec2::new(2.0, 2.0));
+            painter.rect_filled(inner, CornerRadius::same(7), pal.card);
+            painter.rect_stroke(
+                inner,
+                CornerRadius::same(7),
+                Stroke::new(1.0, pal.hairline),
+                StrokeKind::Inside,
+            );
+        }
+        if index > 0 {
+            painter.vline(
+                segment.left(),
+                egui::Rangef::new(segment.top() + 6.0, segment.bottom() - 6.0),
+                Stroke::new(1.0, pal.hairline.gamma_multiply(0.7)),
+            );
+        }
+        painter.text(
+            segment.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            FontId::proportional(11.5),
+            if index == selected { pal.text } else { pal.text_dim },
+        );
+    }
+    if response.clicked() {
+        response.interact_pointer_pos().map(|pos| {
+            (((pos.x - rect.left()) / segment_width).floor() as usize).min(labels.len() - 1)
+        })
+    } else {
+        None
+    }
+}
+
+fn compact_action(
     ui: &mut Ui,
     label: &str,
     active: bool,
     pal: &crate::theme::Palette,
-    command: ChemistryCommand,
-    queue: &mut Vec<AppCommand>,
-) {
-    if widgets::pill_button(ui, label, active, pal).clicked() {
-        queue.push(AppCommand::Chemistry(command));
+    width: f32,
+) -> bool {
+    ui.add_sized(
+        [width, 28.0],
+        egui::Button::new(
+            RichText::new(label)
+                .size(11.5)
+                .color(if active { pal.text } else { pal.text_dim }),
+        )
+        .fill(if active {
+            pal.given.gamma_multiply(0.16)
+        } else {
+            pal.canvas
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if active {
+                pal.given.gamma_multiply(0.55)
+            } else {
+                pal.hairline
+            },
+        ))
+        .corner_radius(CornerRadius::same(8)),
+    )
+    .clicked()
+}
+
+/// 2 列试剂胶囊：左侧 6px 色点 + 名称，配方高亮时用细绿描边提示。
+fn reagent_chip(
+    ui: &mut Ui,
+    reagent: &Reagent,
+    width: f32,
+    pal: &crate::theme::Palette,
+    highlighted: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 31.0), Sense::click_and_drag());
+    let hovered = response.hovered();
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(9),
+        if hovered { pal.card } else { pal.canvas },
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(
+            if highlighted { 1.4 } else { 1.0 },
+            if highlighted {
+                pal.given
+            } else if hovered {
+                pal.text_dim
+            } else {
+                pal.hairline
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let color = parse_hex(&reagent.color);
+    painter.circle_filled(
+        Pos2::new(rect.left() + 13.0, rect.center().y),
+        3.0,
+        Color32::from_rgba_unmultiplied(
+            (color[0] * 255.0) as u8,
+            (color[1] * 255.0) as u8,
+            (color[2] * 255.0) as u8,
+            235,
+        ),
+    );
+    painter.text(
+        Pos2::new(rect.left() + 22.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        &reagent.name,
+        FontId::proportional(11.5),
+        pal.text,
+    );
+    response
+}
+
+fn mini_pour_chip(ui: &mut Ui, reagent: &Reagent, pal: &crate::theme::Palette) -> bool {
+    let color = parse_hex(&reagent.color);
+    let response = ui.add(
+        egui::Button::new(
+            RichText::new(format!("  {}", reagent.name))
+                .size(10.8)
+                .color(pal.text),
+        )
+        .fill(pal.canvas)
+        .stroke(Stroke::new(1.0, pal.hairline))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(94.0, 25.0)),
+    );
+    ui.painter().circle_filled(
+        Pos2::new(response.rect.left() + 9.0, response.rect.center().y),
+        2.6,
+        Color32::from_rgba_unmultiplied(
+            (color[0] * 255.0) as u8,
+            (color[1] * 255.0) as u8,
+            (color[2] * 255.0) as u8,
+            220,
+        ),
+    );
+    response.clicked()
+}
+
+fn reagent_group(id: &str, category: &str) -> usize {
+    match id {
+        "luminol" | "fluorescein_sodium" | "rhodamine_b" | "quinine" => 2,
+        "sodium_metal" | "copper_metal" | "concentrated_nitric" | "concentrated_sulfuric"
+        | "blue_crystal_a" | "catalyst_b" | "bz_reagent" | "sodium_acetate"
+        | "concentrated_peroxide" | "foam_pigment" => 3,
+        "water" | "hydrogen_peroxide" | "dilute_acid" | "alkali" | "phenolphthalein"
+        | "reducer" | "potassium_permanganate" | "ammonia" | "chloroform" | "iodine" => 0,
+        _ => {
+            if category.contains("紫外") || category.contains("冷光") {
+                2
+            } else if category.contains("彩蛋") || category.contains("安全") {
+                3
+            } else if category.contains("基础") || category.contains("指示") {
+                0
+            } else {
+                1
+            }
+        }
+    }
+}
+
+fn reaction_group(id: &str, effect: &str) -> usize {
+    if matches!(id, "luminol" | "fluorescein" | "rhodamine" | "quinine") {
+        0
+    } else if id.starts_with("garden_") || matches!(id, "golden_rain" | "hot_ice") {
+        1
+    } else if matches!(
+        id,
+        "elephant_toothpaste" | "sodium" | "copper_nitric" | "acid_splash" | "hidden_ending"
+    ) {
+        3
+    } else if id.starts_with("chameleon_")
+        || id.starts_with("phenolphthalein_")
+        || matches!(id, "extraction" | "bz" | "copper_complex" | "blood_complex")
+    {
+        2
+    } else {
+        match effect {
+            "luminol_glow" | "fluorescence_green" | "fluorescence_pink" | "fluorescence_blue" => 0,
+            "golden_rain" | "hot_ice" | "garden_blue" | "garden_pink" | "garden_green"
+            | "garden_amber" => 1,
+            "foam_column" | "sodium_dance" | "copper_nitric" | "acid_splash" | "hidden_ending" => 3,
+            _ => 2,
+        }
+    }
+}
+
+fn effect_tag(effect: &str) -> &'static str {
+    match effect {
+        "luminol_glow" => "冷光",
+        "fluorescence_green" | "fluorescence_pink" | "fluorescence_blue" => "荧光",
+        "extraction" => "萃取",
+        "bz_oscillation" => "振荡",
+        "golden_rain" | "hot_ice" => "结晶",
+        "garden_blue" | "garden_pink" | "garden_green" | "garden_amber" => "晶枝",
+        "chameleon" => "变色",
+        "copper_complex" | "blood_complex" => "配合",
+        "phenolphthalein_color" => "酸碱",
+        "foam_column" => "发泡",
+        "sodium_dance" => "高能",
+        "copper_nitric" => "烟雾",
+        "acid_splash" => "安全",
+        "hidden_ending" => "彩蛋",
+        _ => "实验",
+    }
+}
+
+fn recipe_hint(id: &str, effect: &str) -> &'static str {
+    match id {
+        "luminol" => "暗室中依次加入鲁米诺、过氧化氢、铁氰化钾，冷光会沿羽流扩散。",
+        "fluorescein" | "rhodamine" | "quinine" => "倒入荧光试剂后打开紫外灯并进入暗室，沿光锥观察。",
+        "hot_ice" => "倒入过饱和醋酸钠后点「投晶种」，凝结波会从投种点扩散。",
+        "golden_rain" => "先加热让沉淀溶解，再切冰浴，金色晶体雨会缓慢落下。",
+        "garden_copper" | "garden_cobalt" | "garden_nickel" | "garden_iron" => {
+            "先倒硅酸钠水玻璃，再加对应金属盐，晶枝会从杯底向上生长。"
+        }
+        "phenolphthalein_alkali" => "先加酚酞，再加碱液，溶液会晕开成紫红色。",
+        "phenolphthalein_acid" => "在粉红溶液中加入稀酸，颜色会褪回无色，可再加碱反复。",
+        "bz" => "倒入 BZ 振荡试剂后静置约 30 秒，观察颜色波在杯中传递。",
+        "elephant_toothpaste" => "建议先开通风橱，再依次加入浓过氧化氢、发泡色素与碘化钾。",
+        "sodium" => "高风险演示：先开通风橱，再投入金属钠块观察弹跳与火花。",
+        "copper_nitric" => "高风险演示：先开通风橱，再让铜片与浓硝酸接触。",
+        "acid_splash" => "安全演示：向浓硫酸中倒水会剧烈放热，请记住正确顺序。",
+        "hidden_ending" => "加入蓝晶前体 A 与催化剂 B，静置约 1 秒解锁 99.1%。",
+        "extraction" => "倒入重质有机溶剂与碘水，静置分层后再摇一摇观察紫色迁移。",
+        "copper_complex" => "先倒硫酸铜，再加氨水；少量生成浅蓝沉淀，过量转为深蓝。",
+        "blood_complex" => "氯化铁与硫氰酸钾相遇即出现血红色配合物。",
+        _ if id.starts_with("chameleon_") => "高锰酸钾加入碱或还原剂，颜色会从接触点逐层推进。",
+        _ => match effect {
+            "luminol_glow" => "需要暗室环境，三种冷光试剂相遇后观察蓝色辉光。",
+            "fluorescence_green" | "fluorescence_pink" | "fluorescence_blue" => {
+                "需要暗室 + 紫外灯，沿光锥扫过液面观察荧光。"
+            }
+            "golden_rain" | "hot_ice" | "garden_blue" | "garden_pink" | "garden_green"
+            | "garden_amber" => "注意温度与加料顺序，结晶会沿杯底缓慢生长。",
+            "foam_column" | "sodium_dance" | "copper_nitric" | "acid_splash" => {
+                "高能演示，建议先打开通风橱再操作。"
+            }
+            "hidden_ending" => "按提示加入两种隐藏试剂并静置。",
+            _ => "按配方顺序加入所需试剂，观察颜色变化。",
+        },
     }
 }
 
@@ -1447,5 +1905,33 @@ mod tests {
         engine.seed();
         assert!(engine.temperature_c > before);
         assert!(engine.prompt.as_ref().is_some_and(|p| p.title == "晶种已落下"));
+    }
+
+    #[test]
+    fn 试剂四分类覆盖全部试剂且无遗漏() {
+        let reagents = load_reagents();
+        let mut counts = [0usize; 4];
+        for reagent in &reagents {
+            let group = reagent_group(&reagent.id, &reagent.category);
+            assert!(group < 4, "{} 未归入四分类", reagent.id);
+            counts[group] += 1;
+        }
+        assert!(counts.iter().all(|count| *count > 0));
+        assert_eq!(counts.iter().sum::<usize>(), reagents.len());
+    }
+
+    #[test]
+    fn 配方四分组覆盖全部反应且都有步骤提示() {
+        let reactions = load_reactions();
+        let mut counts = [0usize; 4];
+        for reaction in &reactions {
+            let group = reaction_group(&reaction.id, &reaction.effect);
+            assert!(group < 4, "{} 未归入四分组", reaction.id);
+            counts[group] += 1;
+            assert!(!recipe_hint(&reaction.id, &reaction.effect).is_empty());
+            assert!(!effect_tag(&reaction.effect).is_empty());
+        }
+        assert!(counts.iter().all(|count| *count > 0));
+        assert_eq!(counts.iter().sum::<usize>(), reactions.len());
     }
 }
