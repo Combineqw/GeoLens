@@ -67,8 +67,10 @@ pub struct LabUniforms {
     pub uv: [f32; 4],
     /// gravity x, gravity y, heating, cooling
     pub gravity: [f32; 4],
-    /// stirring, quiet, shake, reserved
+    /// stirring, quiet, cup corner radius, reserved
     pub flags: [f32; 4],
+    /// Shared screen-UV beaker bounds: left, right, top, bottom (Y points down).
+    pub cup: [f32; 4],
 }
 
 #[derive(Clone)]

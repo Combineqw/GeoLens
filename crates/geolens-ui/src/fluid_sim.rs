@@ -12,12 +12,18 @@ pub const LOW_PARTICLES: usize = 250;
 const CELL_SIZE: f32 = 0.045;
 const SUPPORT: f32 = CELL_SIZE * 2.0;
 const SUPPORT_SQ: f32 = SUPPORT * SUPPORT;
-const REST_DENSITY: f32 = 1350.0;
+const GRID_RADIUS: i32 = 2;
+const GRID_OFFSETS: i32 = (GRID_RADIUS * 2 + 1) * (GRID_RADIUS * 2 + 1);
+// 以初始粒子间距下的 Poly6 核密度为静止密度；旧值 1350 比核密度大约四个
+// 数量级，导致压力约束完全失效，液体只能像松散点阵一样运动。
+const REST_DENSITY: f32 = 0.1488;
 const PRESSURE_EPSILON: f32 = 180.0;
-const LEFT: f32 = 0.23;
-const RIGHT: f32 = 0.77;
-const BOTTOM: f32 = 0.16;
-const TOP: f32 = 0.93;
+/// 烧杯几何的唯一坐标真源：归一化屏幕 UV，原点在左上，Y 轴向下。
+pub const CUP_LEFT: f32 = 0.23;
+pub const CUP_RIGHT: f32 = 0.77;
+pub const CUP_TOP: f32 = 0.16;
+pub const CUP_BOTTOM: f32 = 0.93;
+pub const CUP_CORNER_RADIUS: f32 = 0.04;
 const PI: f32 = std::f32::consts::PI;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +116,7 @@ pub struct FluidEnv {
 impl Default for FluidEnv {
     fn default() -> Self {
         Self {
-            gravity: [0.0, -1.0],
+            gravity: [0.0, 1.35],
             stirring: false,
             heating: 0.0,
             cooling: 0.0,
@@ -133,9 +139,12 @@ pub struct FluidSim {
     temperatures: Vec<f32>,
     rng: u32,
     gravity_tilt: f32,
+    last_gravity: [f32; 2],
     stirring: bool,
     shaking: f32,
     crystallization: Option<Crystallization>,
+    sleeping: bool,
+    calm_frames: u8,
 }
 
 impl FluidSim {
@@ -148,12 +157,16 @@ impl FluidSim {
             temperatures: Vec::with_capacity(quality),
             rng: 0,
             gravity_tilt: 0.0,
+            last_gravity: [0.0, 1.35],
             stirring: false,
             shaking: 0.0,
             crystallization: None,
+            sleeping: false,
+            calm_frames: 0,
         };
-        let spacing = 0.0235;
-        let columns = 21;
+        // 25 列可整除 250/450 两档，避免顶面出现半排粒子造成的“台阶”。
+        let spacing = 0.021;
+        let columns = 25;
         for index in 0..quality {
             let column = index % columns;
             let row = index / columns;
@@ -161,8 +174,8 @@ impl FluidSim {
             let jitter_y = (rng.unit() - 0.5) * 0.004;
             let particle = Particle::new(
                 [
-                    LEFT + 0.035 + column as f32 * spacing + jitter_x,
-                    BOTTOM + 0.035 + row as f32 * spacing + jitter_y,
+                    CUP_LEFT + 0.018 + column as f32 * spacing + jitter_x,
+                    CUP_BOTTOM - 0.028 - row as f32 * spacing + jitter_y,
                 ],
                 FluidPhase::Water,
                 [0.20, 0.63, 0.92, 0.82],
@@ -175,9 +188,22 @@ impl FluidSim {
     }
 
     pub fn set_quality(&mut self, quality: usize) {
-        self.quality = normalized_quality(quality);
-        self.particles.truncate(self.quality);
-        self.temperatures.truncate(self.quality);
+        let target = normalized_quality(quality);
+        self.quality = target;
+        self.particles.truncate(target);
+        self.temperatures.truncate(target);
+        let missing = target.saturating_sub(self.particles.len());
+        if missing > 0 {
+            // 升档时补齐真实粒子，而不只是修改“画质”数字。
+            self.pour(
+                FluidPhase::Water,
+                1.0,
+                [0.20, 0.63, 0.92, 0.82],
+                0.0,
+                [0.0; 4],
+                missing,
+            );
+        }
     }
 
     pub fn pour(
@@ -192,7 +218,7 @@ impl FluidSim {
         let amount = amount.min(self.quality);
         for _ in 0..amount {
             let x = 0.5 + (self.next_random() - 0.5) * 0.055;
-            let y = TOP - 0.018 - self.next_random() * 0.018;
+            let y = CUP_TOP + 0.035 + self.next_random() * 0.018;
             let mut particle = Particle::new([x, y], phase, color)
                 .with_mass(mass)
                 .with_emission(emission)
@@ -200,7 +226,7 @@ impl FluidSim {
                 .with_seed(self.next_random());
             particle.vel = [
                 (self.next_random() - 0.5) * 0.055,
-                -0.24 - self.next_random() * 0.12,
+                0.24 + self.next_random() * 0.12,
             ];
             self.push_poured_particle(particle);
         }
@@ -230,6 +256,7 @@ impl FluidSim {
         let index = self.particles.len();
         self.particles.push(particle);
         self.temperatures.push(0.5);
+        self.wake();
         Some(index)
     }
 
@@ -252,10 +279,12 @@ impl FluidSim {
         {
             self.particles[index] = particle;
             self.temperatures[index] = 0.5;
+            self.wake();
         }
     }
 
     pub fn set_gravity_tilt(&mut self, degrees: f32) {
+        self.wake();
         self.gravity_tilt = if degrees.is_finite() {
             degrees.clamp(-75.0, 75.0)
         } else {
@@ -265,10 +294,16 @@ impl FluidSim {
 
     pub fn set_stirring(&mut self, on: bool) {
         self.stirring = on;
+        if on {
+            self.wake();
+        }
     }
 
     pub fn shake(&mut self, strength: f32) {
         self.shaking = finite_nonnegative(strength).min(2.0);
+        if self.shaking > 0.0 {
+            self.wake();
+        }
     }
 
     pub fn trigger_crystallization(&mut self, origin: [f32; 2], color: [f32; 4]) {
@@ -278,20 +313,25 @@ impl FluidSim {
             radius: 0.0,
             active: true,
         });
+        self.wake();
     }
 
     pub fn trigger_bubbles(&mut self, count: usize, color: [f32; 4]) {
         let count = count.min(self.quality.saturating_sub(self.particles.len()));
         for _ in 0..count {
-            let x = LEFT + 0.05 + self.next_random() * (RIGHT - LEFT - 0.10);
-            let mut particle = Particle::new([x, BOTTOM + 0.025], FluidPhase::Bubble, color)
+            let x = CUP_LEFT + 0.05 + self.next_random() * (CUP_RIGHT - CUP_LEFT - 0.10);
+            let mut particle = Particle::new(
+                [x, CUP_BOTTOM - 0.025],
+                FluidPhase::Bubble,
+                color,
+            )
                 .with_emission(0.08)
                 .with_uv_color(color)
                 .with_life(5.0 + self.next_random() * 3.0)
                 .with_seed(self.next_random());
             particle.vel = [
                 (self.next_random() - 0.5) * 0.05,
-                0.14 + self.next_random() * 0.08,
+                -0.14 - self.next_random() * 0.08,
             ];
             self.push_particle(particle);
         }
@@ -315,6 +355,8 @@ impl FluidSim {
         self.crystallization = None;
         self.stirring = false;
         self.shaking = 0.0;
+        self.sleeping = false;
+        self.calm_frames = 0;
     }
 
     pub fn energy(&self) -> f32 {
@@ -340,6 +382,24 @@ impl FluidSim {
         if !dt.is_finite() || dt <= 0.0 || self.particles.is_empty() {
             return false;
         }
+        let gravity = self.effective_gravity(env);
+        let gravity_changed = (gravity[0] - self.last_gravity[0]).abs() > 1.0e-5
+            || (gravity[1] - self.last_gravity[1]).abs() > 1.0e-5;
+        self.last_gravity = gravity;
+        let externally_driven = gravity_changed
+            || self.stirring
+            || env.stirring
+            || env.heating > 0.001
+            || env.cooling > 0.001
+            || env.shaking > 0.001
+            || self.shaking > 0.001
+            || self.crystallization.is_some_and(|wave| wave.active);
+        if externally_driven {
+            self.wake();
+        }
+        if self.sleeping {
+            return false;
+        }
         let dt = dt.clamp(1.0 / 240.0, 1.0 / 30.0);
         let substeps = ((dt / (1.0 / 90.0)).ceil() as usize).clamp(1, 3);
         let h = dt / substeps as f32;
@@ -352,43 +412,57 @@ impl FluidSim {
             self.update_lifetimes(h);
         }
         self.advance_crystallization(dt);
-        let externally_driven = self.stirring
-            || env.stirring
-            || env.heating > 0.001
-            || env.cooling > 0.001
-            || env.shaking > 0.001
-            || self.shaking > 0.001
-            || self.crystallization.is_some_and(|wave| wave.active);
-        self.energy() > 1.0e-6 || externally_driven
+        let energy = self.energy();
+        if !externally_driven && energy < 5.0e-6 {
+            // PBF 在静水/倾斜静水附近仍会有极小压力抖动；连续安静一段时间后
+            // 主动休眠并清零速度，使节能降帧与“最终停稳”同时成立。
+            self.calm_frames = self.calm_frames.saturating_add(1);
+            if self.calm_frames >= 24 {
+                for particle in &mut self.particles {
+                    particle.vel = [0.0; 2];
+                }
+                self.sleeping = true;
+            }
+        } else {
+            self.calm_frames = 0;
+        }
+        if self.sleeping {
+            return false;
+        }
+        energy > 1.0e-6 || externally_driven
+    }
+
+    fn effective_gravity(&self, env: FluidEnv) -> [f32; 2] {
+        let base = finite_vec(env.gravity);
+        let tilt = self.gravity_tilt.to_radians();
+        if self.gravity_tilt.abs() > f32::EPSILON {
+            let magnitude = base[0].hypot(base[1]).clamp(0.0, 3.0);
+            [tilt.sin() * magnitude, tilt.cos() * magnitude]
+        } else {
+            [base[0].clamp(-3.0, 3.0), base[1].clamp(-3.0, 3.0)]
+        }
     }
 
     fn integrate(&mut self, dt: f32, env: FluidEnv) {
-        let base = finite_vec(env.gravity);
-        let tilt = self.gravity_tilt.to_radians();
-        let gravity = if self.gravity_tilt.abs() > f32::EPSILON {
-            let magnitude = base[0].hypot(base[1]).clamp(0.0, 3.0);
-            [tilt.sin() * magnitude, -tilt.cos() * magnitude]
-        } else {
-            [base[0].clamp(-3.0, 3.0), base[1].clamp(-3.0, 3.0)]
-        };
+        let gravity = self.effective_gravity(env);
         let damping = (-2.8 * dt).exp();
         self.shaking *= (-3.5 * dt).exp();
         for (index, particle) in self.particles.iter_mut().enumerate() {
             let mut acceleration = gravity;
             match particle.phase {
-                FluidPhase::Organic => acceleration[1] -= 0.035,
-                FluidPhase::Crystal => acceleration[1] -= 0.10,
+                FluidPhase::Organic => acceleration[1] += 0.035,
+                FluidPhase::Crystal => acceleration[1] += 0.10,
                 FluidPhase::Bubble => {
-                    acceleration[1] += 0.28;
+                    acceleration[1] -= 0.28;
                     acceleration[0] += (particle.seed - 0.5) * 0.025;
                 }
-                FluidPhase::Sodium => acceleration[1] -= 0.12,
+                FluidPhase::Sodium => acceleration[1] += 0.12,
                 FluidPhase::Water => {}
             }
             if self.stirring || env.stirring {
                 let dx = particle.pos[0] - 0.5;
-                let dy = particle.pos[1] - (BOTTOM + 0.10);
-                let falloff = (1.0 - (dy / 0.36).clamp(0.0, 1.0)).max(0.0);
+                let dy = particle.pos[1] - (CUP_BOTTOM - 0.10);
+                let falloff = 1.0 - (dy.abs() / 0.36).clamp(0.0, 1.0);
                 acceleration[0] += -dy * 8.0 * falloff;
                 acceleration[1] += dx * 8.0 * falloff;
             }
@@ -411,13 +485,13 @@ impl FluidSim {
             return;
         }
         let previous: Vec<[f32; 2]> = self.particles.iter().map(|particle| particle.pos).collect();
+        let integrated_velocities: Vec<[f32; 2]> =
+            self.particles.iter().map(|particle| particle.vel).collect();
         let mut densities = vec![0.0; self.particles.len()];
         let mut lambdas = vec![0.0; self.particles.len()];
-        for iteration in 0..3 {
+        for _ in 0..3 {
             let grid = self.build_grid();
-            if iteration == 0 {
-                self.compute_densities(&grid, &mut densities);
-            }
+            self.compute_densities(&grid, &mut densities);
             self.compute_lambdas(&grid, &densities, &mut lambdas);
             let corrections = self.compute_corrections(&grid, &lambdas);
             for (index, particle) in self.particles.iter_mut().enumerate() {
@@ -429,8 +503,11 @@ impl FluidSim {
         }
         for (index, particle) in self.particles.iter_mut().enumerate() {
             for axis in 0..2 {
-                particle.vel[axis] =
-                    ((particle.pos[axis] - previous[index][axis]) / dt).clamp(-2.5, 2.5);
+                // previous 是积分后的位置；保留积分速度，只叠加密度投影造成的位移，
+                // 否则自由下落的速度会被每帧清零，液体永远无法在重力下移动。
+                let projected = (particle.pos[axis] - previous[index][axis]) / dt;
+                particle.vel[axis] = (integrated_velocities[index][axis] + projected)
+                    .clamp(-2.5, 2.5);
             }
         }
     }
@@ -472,12 +549,14 @@ impl FluidSim {
                 let dy = particle.pos[1] - other.pos[1];
                 density_gradient_sum += gradient * gradient * (dx * dx + dy * dy);
             }
-            let constraint = densities[index] / REST_DENSITY - 1.0;
+            // 只抵抗压缩，不产生张力：稀疏的倒入液滴若被 PBF“吸”成一点，
+            // 会在杯口附近静止，这正是旧版试剂不落底的另一层原因。
+            let constraint = (densities[index] / REST_DENSITY - 1.0).max(0.0);
             // 少量人工压力抑制高密度粒子簇的塌陷。
             let scorr = -0.0008 * density_gradient_sum.max(0.0);
             let denominator = gradient_sum + scorr + PRESSURE_EPSILON;
-            lambdas[index] = if denominator.abs() > f32::EPSILON {
-                (-constraint / denominator).clamp(-0.08, 0.08)
+            lambdas[index] = if denominator > f32::EPSILON && constraint > 0.0 {
+                (-constraint / denominator).clamp(-0.08, 0.0)
             } else {
                 0.0
             };
@@ -601,27 +680,37 @@ impl FluidSim {
                 FluidPhase::Crystal => 0.16,
                 _ => 0.12,
             };
-            if particle.pos[0] < LEFT {
-                particle.pos[0] = LEFT;
+            if particle.pos[1] > CUP_BOTTOM {
+                particle.pos[1] = CUP_BOTTOM;
+                particle.vel[1] = -particle.vel[1].abs() * restitution;
+            }
+
+            // 杯底是圆角而非矩形：越接近底边，可用横向范围越小，避免粒子穿模。
+            let corner_start = CUP_BOTTOM - CUP_CORNER_RADIUS;
+            let corner_t = ((particle.pos[1] - corner_start) / CUP_CORNER_RADIUS)
+                .clamp(0.0, 1.0);
+            let inset = CUP_CORNER_RADIUS
+                * (1.0 - (1.0 - corner_t * corner_t).max(0.0).sqrt());
+            let left = CUP_LEFT + inset;
+            let right = CUP_RIGHT - inset;
+            if particle.pos[0] < left {
+                particle.pos[0] = left;
                 particle.vel[0] = particle.vel[0].abs() * restitution;
-            } else if particle.pos[0] > RIGHT {
-                particle.pos[0] = RIGHT;
+            } else if particle.pos[0] > right {
+                particle.pos[0] = right;
                 particle.vel[0] = -particle.vel[0].abs() * restitution;
             }
-            if particle.pos[1] < BOTTOM {
-                particle.pos[1] = BOTTOM;
-                particle.vel[1] = particle.vel[1].abs() * restitution;
-            }
-            // 顶部是开口：只约束向上越界过大的粒子，向瓶口内落下不反弹。
-            if particle.pos[1] > TOP {
+
+            // 顶部开口仍允许少量喷溅；向上的气泡到达杯口后柔和回落。
+            if particle.pos[1] < CUP_TOP {
                 if particle.phase == FluidPhase::Bubble {
-                    particle.pos[1] = TOP;
-                    particle.vel[1] = -particle.vel[1].abs() * restitution;
-                } else if particle.vel[1] > 0.0 && particle.pos[1] < TOP + 0.035 {
-                    // 允许粒子从开口进入后受重力自然落回。
+                    particle.pos[1] = CUP_TOP;
+                    particle.vel[1] = particle.vel[1].abs() * restitution;
+                } else if particle.vel[1] < 0.0 && particle.pos[1] > CUP_TOP - 0.035 {
+                    // 保留杯口附近的喷溅，重力会在下一步把它带回杯内。
                 } else {
-                    particle.pos[1] = TOP;
-                    particle.vel[1] = -particle.vel[1].abs() * restitution;
+                    particle.pos[1] = CUP_TOP;
+                    particle.vel[1] = particle.vel[1].abs() * restitution;
                 }
             }
             if particle.vel[0].abs() < 0.0015 {
@@ -692,6 +781,11 @@ impl FluidSim {
         Grid { cells }
     }
 
+    fn wake(&mut self) {
+        self.sleeping = false;
+        self.calm_frames = 0;
+    }
+
     fn next_random(&mut self) -> f32 {
         self.rng = self.rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (self.rng >> 8) as f32 / 16_777_216.0
@@ -733,11 +827,12 @@ impl Iterator for Neighbors<'_> {
                 self.current = &self.current[1..];
                 return Some(index);
             }
-            if self.offset >= 9 {
+            if self.offset >= GRID_OFFSETS {
                 return None;
             }
-            let dx = self.offset % 3 - 1;
-            let dy = self.offset / 3 - 1;
+            let span = GRID_RADIUS * 2 + 1;
+            let dx = self.offset % span - GRID_RADIUS;
+            let dy = self.offset / span - GRID_RADIUS;
             self.offset += 1;
             self.current = self
                 .grid
@@ -826,8 +921,8 @@ fn finite_vec(value: [f32; 2]) -> [f32; 2] {
 
 fn finite_pos(value: [f32; 2]) -> [f32; 2] {
     [
-        finite(value[0]).clamp(LEFT, RIGHT),
-        finite(value[1]).clamp(BOTTOM, TOP),
+        finite(value[0]).clamp(CUP_LEFT, CUP_RIGHT),
+        finite(value[1]).clamp(CUP_TOP, CUP_BOTTOM),
     ]
 }
 
@@ -866,8 +961,8 @@ mod tests {
         for particle in &sim.particles {
             assert!(particle.pos[0].is_finite() && particle.pos[1].is_finite());
             assert!(particle.vel[0].is_finite() && particle.vel[1].is_finite());
-            assert!(particle.pos[0] >= LEFT - 1.0e-5 && particle.pos[0] <= RIGHT + 1.0e-5);
-            assert!(particle.pos[1] >= BOTTOM - 1.0e-5 && particle.pos[1] <= TOP + 1.0e-5);
+            assert!(particle.pos[0] >= CUP_LEFT - 1.0e-5 && particle.pos[0] <= CUP_RIGHT + 1.0e-5);
+            assert!(particle.pos[1] >= CUP_TOP - 1.0e-5 && particle.pos[1] <= CUP_BOTTOM + 1.0e-5);
         }
     }
 
@@ -884,6 +979,17 @@ mod tests {
             assert!(result.is_none());
         }
         assert_eq!(sim.particles.len(), LOW_PARTICLES);
+    }
+
+    #[test]
+    fn quality_changes_match_real_particle_count() {
+        let mut sim = FluidSim::new(DEFAULT_PARTICLES);
+        sim.set_quality(LOW_PARTICLES);
+        assert_eq!(sim.particles.len(), LOW_PARTICLES);
+        assert_eq!(sim.temperatures.len(), LOW_PARTICLES);
+        sim.set_quality(DEFAULT_PARTICLES);
+        assert_eq!(sim.particles.len(), DEFAULT_PARTICLES);
+        assert_eq!(sim.temperatures.len(), DEFAULT_PARTICLES);
     }
 
     #[test]
@@ -941,6 +1047,96 @@ mod tests {
         }
         assert!(!moving);
         assert!(sim.energy() < 1.0e-6);
+    }
+
+    #[test]
+    fn liquid_settles_against_rounded_bottom() {
+        let mut sim = FluidSim::new(LOW_PARTICLES);
+        let mut moving = true;
+        for _ in 0..600 {
+            moving = sim.step(1.0 / 60.0, FluidEnv::default());
+            if !moving {
+                break;
+            }
+        }
+        assert!(!moving, "液体应在静置后停止重绘");
+        assert!(sim
+            .particles
+            .iter()
+            .any(|particle| particle.pos[1] >= CUP_BOTTOM - 0.04));
+        let near_bottom = sim
+            .particles
+            .iter()
+            .filter(|particle| particle.pos[1] >= CUP_BOTTOM - 0.32)
+            .count();
+        assert!(near_bottom * 10 >= sim.particles.len() * 9);
+    }
+
+    #[test]
+    fn poured_reagent_enters_at_rim_and_falls_downward() {
+        let mut sim = FluidSim::new(LOW_PARTICLES);
+        sim.clear();
+        sim.pour(
+            FluidPhase::Water,
+            1.0,
+            [0.2, 0.6, 0.9, 1.0],
+            0.0,
+            [0.0; 4],
+            8,
+        );
+        assert!(sim.particles.iter().all(|particle| {
+            (CUP_TOP + 0.03..CUP_TOP + 0.06).contains(&particle.pos[1])
+                && particle.vel[1] > 0.0
+        }));
+        for _ in 0..180 {
+            sim.step(1.0 / 60.0, FluidEnv::default());
+        }
+        assert!(sim
+            .particles
+            .iter()
+            .all(|particle| particle.pos[1] >= CUP_BOTTOM - 0.04));
+    }
+
+    #[test]
+    fn tilt_wakes_fluid_forms_sloped_surface_then_settles() {
+        let mut sim = FluidSim::new(LOW_PARTICLES);
+        for _ in 0..600 {
+            if !sim.step(1.0 / 60.0, FluidEnv::default()) {
+                break;
+            }
+        }
+        let angle = -10.0_f32.to_radians();
+        let tilted = FluidEnv {
+            gravity: [angle.sin() * 1.35, angle.cos() * 1.35],
+            ..FluidEnv::default()
+        };
+        assert!(sim.step(1.0 / 60.0, tilted), "倾斜必须唤醒流体");
+        let mut moving = true;
+        for _ in 0..600 {
+            moving = sim.step(1.0 / 60.0, tilted);
+            if !moving {
+                break;
+            }
+        }
+        assert!(!moving, "倾斜后的液体也应最终停稳");
+        let left_top = sim
+            .particles
+            .iter()
+            .filter(|particle| particle.pos[0] < CUP_LEFT + 0.10)
+            .map(|particle| particle.pos[1])
+            .min_by(f32::total_cmp)
+            .unwrap_or(CUP_BOTTOM);
+        let right_top = sim
+            .particles
+            .iter()
+            .filter(|particle| particle.pos[0] > CUP_RIGHT - 0.10)
+            .map(|particle| particle.pos[1])
+            .min_by(f32::total_cmp)
+            .unwrap_or(CUP_BOTTOM);
+        assert!(
+            right_top - left_top > 0.010,
+            "液面应沿重力方向形成可见斜度: left={left_top}, right={right_top}"
+        );
     }
 
     #[test]

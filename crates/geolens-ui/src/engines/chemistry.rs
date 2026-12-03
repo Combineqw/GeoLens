@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use egui::{
-    Color32, CornerRadius, Painter, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, RichText, ScrollArea, Sense,
+    Stroke, Ui, Vec2,
 };
 use serde::Deserialize;
 
@@ -15,7 +16,10 @@ use super::{ActionSpec, EngineCtx, EngineOutcome, EngineSnapshot, LabEngine, Rea
 use crate::app_bus::{
     AiReactionSpec, AppCommand, ChemistryCommand, ChemistrySnapshot, ReactionRecord, ThoughtPrompt,
 };
-use crate::fluid_sim::{FluidEnv, FluidPhase, FluidSim, DEFAULT_PARTICLES, LOW_PARTICLES, MAX_PARTICLES};
+use crate::fluid_sim::{
+    FluidEnv, FluidPhase, FluidSim, CUP_BOTTOM, CUP_CORNER_RADIUS, CUP_LEFT, CUP_RIGHT, CUP_TOP,
+    DEFAULT_PARTICLES, LOW_PARTICLES, MAX_PARTICLES,
+};
 use crate::gpu_lab_renderer::{GpuLabCallback, LabRenderData, LabUniforms, ParticleGpu};
 use crate::widgets;
 
@@ -818,7 +822,8 @@ impl LabEngine for ChemistryEngine {
             params: [self.time as f32, if cx.darkroom { 1.8 } else { 1.0 }, if self.uv_on { 1.0 } else { 0.0 }, if cx.darkroom { 1.0 } else { 0.0 }],
             uv: [self.uv_pos[0], self.uv_pos[1], -0.32, -0.95],
             gravity: [self.tilt_degrees.to_radians().sin(), self.tilt_degrees.to_radians().cos(), if self.heating { 1.0 } else { 0.0 }, if self.ice_bath { 1.0 } else { 0.0 }],
-            flags: [if self.stirring { 1.0 } else { 0.0 }, if cx.quiet { 1.0 } else { 0.0 }, 0.0, 0.0],
+            flags: [if self.stirring { 1.0 } else { 0.0 }, if cx.quiet { 1.0 } else { 0.0 }, CUP_CORNER_RADIUS, 0.0],
+            cup: [CUP_LEFT, CUP_RIGHT, CUP_TOP, CUP_BOTTOM],
         };
         let callback = egui_wgpu::Callback::new_paint_callback(
             rect,
@@ -851,7 +856,10 @@ impl LabEngine for ChemistryEngine {
         if self.hidden_unlocked {
             draw_handcuffs(&painter, rect, self.time, self.hidden_at.unwrap_or(self.time), cx.quiet, cx.pal);
         }
-        draw_uv_lamp(&painter, rect, self.uv_pos, self.uv_on, cx.pal);
+        draw_beaker_scale(&painter, rect, cx.pal);
+        if self.uv_on {
+            draw_uv_lamp(&painter, rect, self.uv_pos, cx.pal);
+        }
     }
 
     fn render_panel(&mut self, ui: &mut Ui, cx: &EngineCtx<'_>) {
@@ -910,8 +918,12 @@ impl LabEngine for ChemistryEngine {
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let quality_label = if self.quality <= LOW_PARTICLES { "画质：省电 250" } else { "画质：细腻 450+" };
-                    if widgets::soft_button(ui, quality_label, &pal).clicked() {
+                    let quality_label = format!(
+                        "画质：{} · {} 粒子",
+                        if self.quality <= LOW_PARTICLES { "省电" } else { "细腻" },
+                        self.fluid.particles.len()
+                    );
+                    if widgets::soft_button(ui, &quality_label, &pal).clicked() {
                         self.push_command(ChemistryCommand::SetQuality(if self.quality <= LOW_PARTICLES { DEFAULT_PARTICLES } else { LOW_PARTICLES }));
                     }
                 });
@@ -1199,18 +1211,45 @@ fn draw_splash(painter: &Painter, rect: Rect, time: f64, quiet: bool) {
     }
 }
 
-fn draw_uv_lamp(painter: &Painter, rect: Rect, uv: [f32; 2], on: bool, pal: &crate::theme::Palette) {
+fn draw_beaker_scale(painter: &Painter, rect: Rect, pal: &crate::theme::Palette) {
+    let color = pal.text_dim.gamma_multiply(0.62);
+    for (milliliters, y) in [(50, 0.72), (100, 0.58), (150, 0.44), (200, 0.30)] {
+        let start = Pos2::new(
+            rect.left() + (CUP_RIGHT - 0.048) * rect.width(),
+            rect.top() + y * rect.height(),
+        );
+        let end = Pos2::new(
+            rect.left() + (CUP_RIGHT - 0.014) * rect.width(),
+            start.y,
+        );
+        painter.line_segment([start, end], Stroke::new(0.8, color));
+        let label = if milliliters == 200 {
+            "200 mL".to_string()
+        } else {
+            milliliters.to_string()
+        };
+        painter.text(
+            Pos2::new(start.x - 4.0, start.y),
+            Align2::RIGHT_CENTER,
+            label,
+            FontId::proportional(9.5),
+            color,
+        );
+    }
+}
+
+fn draw_uv_lamp(painter: &Painter, rect: Rect, uv: [f32; 2], pal: &crate::theme::Palette) {
     let p = Pos2::new(rect.left() + uv[0] * rect.width(), rect.top() + uv[1] * rect.height());
     let dir = Vec2::new(-0.32, -0.95).normalized();
     let normal = Vec2::new(-dir.y, dir.x);
     let tip = p + dir * 18.0;
     let a = tip + normal * 42.0;
     let b = tip - normal * 42.0;
-    let cone = Color32::from_rgba_unmultiplied(120, 80, 255, if on { 24 } else { 10 });
+    let cone = Color32::from_rgba_unmultiplied(120, 80, 255, 24);
     painter.add(egui::Shape::convex_polygon(vec![p, a, b], cone, Stroke::NONE));
     painter.circle_filled(p, 10.0, pal.card);
-    painter.circle_stroke(p, 10.0, Stroke::new(1.4, if on { pal.given } else { pal.text_dim }));
-    painter.circle_filled(tip, 3.2, if on { Color32::from_rgb(155, 110, 255) } else { pal.text_dim });
+    painter.circle_stroke(p, 10.0, Stroke::new(1.4, pal.given));
+    painter.circle_filled(tip, 3.2, Color32::from_rgb(155, 110, 255));
 }
 
 fn draw_handcuffs(painter: &Painter, rect: Rect, now: f64, start: f64, quiet: bool, pal: &crate::theme::Palette) {
