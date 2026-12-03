@@ -36,6 +36,12 @@ fn window_size() -> [f32; 2] {
 }
 
 fn main() -> eframe::Result<()> {
+    // MCP stdio 模式：不创建窗口，只把 JSON-RPC 行转发到已运行的 GUI 本地桥。
+    if std::env::args().any(|argument| argument == "--mcp") {
+        geolens_ui::GeoLensApp::run_mcp_stdio();
+        return Ok(());
+    }
+
     let size = window_size();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

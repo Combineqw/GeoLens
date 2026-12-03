@@ -23,6 +23,9 @@ use crate::layout::{Breakpoint, Split};
 use crate::theme::{Palette, Theme};
 use crate::widgets;
 
+mod ai_panel;
+mod mcp_server;
+
 pub struct GeoLensApp {
     theme: Theme,
     /// 跨学科偏好：去掉水波纹、光点、彩屑与弹簧回弹。
@@ -35,12 +38,16 @@ pub struct GeoLensApp {
     /// 后续 MCP 线程可直接发送命令，无需接触 UI。
     mcp_rx: mpsc::Receiver<AppCommand>,
     mcp_tx: mpsc::Sender<AppCommand>,
+    /// 本地回环 MCP 桥；快照请求回到 UI 线程生成。
+    mcp: mcp_server::McpServer,
+    ai: ai_panel::AiPanel,
 }
 
 impl GeoLensApp {
     pub fn new(cc: &eframe::CreationContext<'_>, data_dir: Option<PathBuf>) -> Self {
         let _ = crate::fonts::install(&cc.egui_ctx);
         let (mcp_tx, mcp_rx) = mpsc::channel();
+        let mcp = mcp_server::start(cc.egui_ctx.clone(), mcp_tx.clone());
         Self {
             theme: Theme::default(),
             quiet: false,
@@ -49,7 +56,14 @@ impl GeoLensApp {
             command_queue: VecDeque::new(),
             mcp_rx,
             mcp_tx,
+            mcp,
+            ai: ai_panel::AiPanel::new(),
         }
+    }
+
+    /// `geolens.exe --mcp`：把 MCP stdio 代理到已运行的 GUI 本地桥。
+    pub fn run_mcp_stdio() {
+        mcp_server::run_stdio_proxy();
     }
 
     fn engine_index_of(&self, subject: Subject) -> Option<usize> {
@@ -198,6 +212,20 @@ impl GeoLensApp {
         }
     }
 
+    /// 所有 MCP 快照请求都在 UI 线程同步取一份完整 AppSnapshot 后回包。
+    fn answer_mcp_requests(&mut self) {
+        let requests = self.mcp.take_requests();
+        if requests.is_empty() {
+            return;
+        }
+        let snapshot = serde_json::to_string_pretty(&self.snapshot()).unwrap_or_else(|error| {
+            serde_json::json!({ "error": format!("快照序列化失败：{error}") }).to_string()
+        });
+        for request in requests {
+            let _ = request.reply.send(snapshot.clone());
+        }
+    }
+
     /// 开发 / 自检用：把第一个可拖顶点拖到指定位置。
     pub fn preview_drag(&mut self, to: (f32, f32)) -> bool {
         self.engine_mut().preview_drag(to)
@@ -232,6 +260,7 @@ impl GeoLensApp {
         let mut next_subject = None;
         let mut quiet_clicked = false;
         let mut theme_clicked = false;
+        let mut ai_clicked = false;
         let mut tool_clicked: Option<ActionSpec> = None;
 
         if bp.is_wide() {
@@ -263,6 +292,7 @@ impl GeoLensApp {
                         pal,
                     )
                     .clicked();
+                    ai_clicked = widgets::pill_button(ui, "AI 推演", self.ai.open, pal).clicked();
                 });
             });
         } else {
@@ -290,6 +320,8 @@ impl GeoLensApp {
                             pal,
                         )
                         .clicked();
+                        ai_clicked =
+                            widgets::pill_button(ui, "AI 推演", self.ai.open, pal).clicked();
                     });
                 });
                 ui.add_space(5.0);
@@ -309,6 +341,9 @@ impl GeoLensApp {
         }
         if theme_clicked {
             self.enqueue(AppCommand::SetDarkroom(!pal.is_dark()));
+        }
+        if ai_clicked {
+            self.ai.open = !self.ai.open;
         }
         if let Some(tool) = tool_clicked {
             self.enqueue(AppCommand::EngineAction {
@@ -379,6 +414,7 @@ impl eframe::App for GeoLensApp {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         sync_target_format(frame);
         self.process_commands(ui.ctx());
+        self.answer_mcp_requests();
 
         let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.05);
         let (pal, theme_animating) = self.theme.render_palette(dt);
@@ -447,6 +483,13 @@ impl eframe::App for GeoLensApp {
         self.engine_mut().overlay(ui.ctx(), &pal, quiet);
         let pending = self.engine_mut().drain_commands();
         self.command_queue.extend(pending);
+
+        let mut ai_commands = Vec::new();
+        self.ai.show(ui.ctx(), &pal, &mut ai_commands);
+        if !ai_commands.is_empty() {
+            self.command_queue.extend(ai_commands);
+            ui.ctx().request_repaint();
+        }
     }
 }
 
