@@ -29,15 +29,17 @@ winit = { version = "0.30", features = ["android-native-activity"] }
 package = "io.github.combineqw.geolens"
 apk_name = "GeoLens"
 version_code = 1
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
 min_sdk_version = 26
 target_sdk_version = 34
-build_targets = ["aarch64-linux-android"]
 
 [package.metadata.android.application]
 label = "GeoLens"
 
-[[package.metadata.android.permission]]
-name = "android.permission.INTERNET"
-
-[package.metadata.android.screen]
+[package.metadata.android.application.activity]
 orientation = "sensorLandscape"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
