@@ -3,6 +3,7 @@
 //! 密钥只写入 `geolens_ai.local.json`（已 gitignore），不进入日志与仓库。
 //! 网络请求在独立线程运行，UI 线程只消费 mpsc 事件。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -38,6 +39,9 @@ struct AiConfig {
     api_key: String,
     #[serde(default)]
     auto_execute: bool,
+    /// 上次成功拉取的模型列表；旧配置缺失时默认为空。
+    #[serde(default)]
+    cached_models: Vec<String>,
 }
 
 fn default_base_url() -> String {
@@ -55,6 +59,7 @@ impl Default for AiConfig {
             model: default_model(),
             api_key: String::new(),
             auto_execute: false,
+            cached_models: Vec::new(),
         }
     }
 }
@@ -91,6 +96,11 @@ enum AiEvent {
     Error(String),
 }
 
+enum ModelEvent {
+    Ok(Vec<String>),
+    Error(String),
+}
+
 pub(super) struct AiPanel {
     pub(super) open: bool,
     config: AiConfig,
@@ -101,6 +111,9 @@ pub(super) struct AiPanel {
     rx: Option<Receiver<AiEvent>>,
     pending: Vec<PendingAction>,
     status: Option<String>,
+    model_rx: Option<Receiver<ModelEvent>>,
+    fetching_models: bool,
+    model_error: Option<String>,
 }
 
 impl AiPanel {
@@ -115,6 +128,9 @@ impl AiPanel {
             rx: None,
             pending: Vec::new(),
             status: None,
+            model_rx: None,
+            fetching_models: false,
+            model_error: None,
         }
     }
 
@@ -125,6 +141,7 @@ impl AiPanel {
         commands: &mut Vec<AppCommand>,
     ) {
         self.pump(ctx, commands);
+        self.pump_models(ctx);
         if !self.open {
             return;
         }
@@ -193,7 +210,7 @@ impl AiPanel {
         ui.add_space(6.0);
 
         if self.config_open {
-            self.draw_config(ui, pal);
+            self.draw_config(ui, ctx, pal);
             ui.add_space(6.0);
         }
 
@@ -247,7 +264,7 @@ impl AiPanel {
         }
     }
 
-    fn draw_config(&mut self, ui: &mut Ui, pal: &crate::theme::Palette) {
+    fn draw_config(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &crate::theme::Palette) {
         egui::Frame::new()
             .fill(pal.canvas)
             .stroke(Stroke::new(1.0, pal.hairline))
@@ -255,7 +272,88 @@ impl AiPanel {
             .inner_margin(egui::Margin::same(9))
             .show(ui, |ui| {
                 config_field(ui, "Base URL", &mut self.config.base_url, false, pal);
-                config_field(ui, "Model", &mut self.config.model, false, pal);
+                ui.label(RichText::new("Model").size(10.0).color(pal.text_dim));
+                ui.horizontal(|ui| {
+                    let button_width = 82.0;
+                    let edit_width = (ui.available_width() - button_width - 6.0).max(110.0);
+                    ui.add_sized(
+                        [edit_width, 24.0],
+                        TextEdit::singleline(&mut self.config.model)
+                            .hint_text("模型 ID")
+                            .font(egui::FontId::proportional(11.2)),
+                    );
+                    let label = if self.fetching_models {
+                        "拉取中…"
+                    } else if self.config.cached_models.is_empty() {
+                        "拉取列表"
+                    } else {
+                        "刷新"
+                    };
+                    let clicked = ui
+                        .add_enabled(
+                            !self.fetching_models,
+                            egui::Button::new(
+                                RichText::new(label).size(10.2).color(if self.fetching_models {
+                                    pal.text_dim
+                                } else {
+                                    pal.text
+                                }),
+                            )
+                            .fill(pal.card)
+                            .stroke(Stroke::new(1.0, pal.hairline))
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(egui::vec2(button_width, 24.0)),
+                        )
+                        .clicked();
+                    if clicked {
+                        self.start_model_fetch(ctx);
+                    }
+                });
+                if !self.config.cached_models.is_empty() {
+                    let models = self.config.cached_models.clone();
+                    let selected = if models.iter().any(|model| model == &self.config.model) {
+                        self.config.model.clone()
+                    } else {
+                        "选择已缓存模型".to_string()
+                    };
+                    let mut picked = None;
+                    egui::ComboBox::from_id_salt("ai-model-combo")
+                        .selected_text(RichText::new(selected).size(10.5).color(pal.text_dim))
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for model in &models {
+                                if ui
+                                    .selectable_label(self.config.model == *model, model)
+                                    .clicked()
+                                {
+                                    picked = Some(model.clone());
+                                }
+                            }
+                        });
+                    if let Some(model) = picked {
+                        self.config.model = model;
+                        self.model_error = None;
+                        self.status = Some(match self.config.save() {
+                            Ok(()) => "模型已选择并保存".into(),
+                            Err(error) => format!("模型选择保存失败：{error}"),
+                        });
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("尚未拉取模型，也可直接手填模型 ID")
+                            .size(9.5)
+                            .color(pal.text_dim),
+                    );
+                }
+                if let Some(error) = &self.model_error {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(error)
+                            .size(9.8)
+                            .color(egui::Color32::from_rgb(196, 112, 92)),
+                    );
+                }
+                ui.add_space(3.0);
                 config_field(ui, "API Key", &mut self.config.api_key, true, pal);
                 ui.checkbox(
                     &mut self.config.auto_execute,
@@ -283,6 +381,66 @@ impl AiPanel {
                     );
                 });
             });
+    }
+
+    fn start_model_fetch(&mut self, ctx: &egui::Context) {
+        if self.fetching_models {
+            return;
+        }
+        if self.config.base_url.trim().is_empty() {
+            self.model_error = Some("请先填写 Base URL".into());
+            return;
+        }
+        self.fetching_models = true;
+        self.model_error = None;
+        let config = self.config.clone();
+        let (tx, rx) = mpsc::channel();
+        self.model_rx = Some(rx);
+        let ctx = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("geolens-ai-models".into())
+            .spawn(move || fetch_model_list(config, tx, ctx));
+    }
+
+    fn pump_models(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.model_rx.take() else {
+            return;
+        };
+        let event = match rx.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Empty) => {
+                self.model_rx = Some(rx);
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.fetching_models = false;
+                self.model_error = Some("模型拉取线程已结束".into());
+                return;
+            }
+        };
+        self.fetching_models = false;
+        match event {
+            ModelEvent::Ok(models) => {
+                if models.is_empty() {
+                    self.model_error = Some("未返回可用模型".into());
+                    return;
+                }
+                if self.config.model.trim().is_empty() {
+                    if let Some(first) = models.first() {
+                        self.config.model = first.clone();
+                    }
+                }
+                self.config.cached_models = models.clone();
+                let _ = self.config.save();
+                self.status = Some(format!("已获取 {} 个模型", models.len()));
+                self.model_error = None;
+                ctx.request_repaint();
+            }
+            ModelEvent::Error(error) => {
+                self.model_error = Some(error);
+                ctx.request_repaint();
+            }
+        }
     }
 
     fn draw_messages(&self, ui: &mut Ui, pal: &crate::theme::Palette) {
@@ -539,6 +697,113 @@ fn config_field(
             .desired_width(f32::INFINITY),
     );
     ui.add_space(3.0);
+}
+
+/// 智能拼接模型列表端点：优先 `{base}/models`，无版本号时再回退 `{base}/v1/models`。
+fn model_urls(base_url: &str) -> Vec<String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Vec::new();
+    }
+    if base.ends_with("/models") {
+        return vec![base.to_string()];
+    }
+    let primary = format!("{base}/models");
+    let has_version = base.split('/').any(|segment| {
+        let mut chars = segment.chars();
+        matches!(chars.next(), Some('v' | 'V'))
+            && chars.next().is_some_and(|c| c.is_ascii_digit())
+    });
+    if has_version {
+        vec![primary]
+    } else {
+        vec![primary, format!("{base}/v1/models")]
+    }
+}
+
+fn fetch_model_list(config: AiConfig, tx: mpsc::Sender<ModelEvent>, ctx: egui::Context) {
+    let urls = model_urls(&config.base_url);
+    if urls.is_empty() {
+        let _ = tx.send(ModelEvent::Error("请先填写 Base URL".into()));
+        ctx.request_repaint();
+        return;
+    }
+    let mut last_error = None;
+    for (index, url) in urls.iter().enumerate() {
+        let mut request = ureq::get(url)
+            .timeout(Duration::from_secs(15))
+            .set("Accept", "application/json");
+        if !config.api_key.trim().is_empty() {
+            request = request.set("Authorization", &format!("Bearer {}", config.api_key.trim()));
+        }
+        match request.call() {
+            Ok(response) => {
+                let text = response.into_string().unwrap_or_default();
+                let event = match parse_model_list(&text) {
+                    Ok(models) => ModelEvent::Ok(models),
+                    Err(error) => ModelEvent::Error(error),
+                };
+                let _ = tx.send(event);
+                ctx.request_repaint();
+                return;
+            }
+            Err(ureq::Error::Status(404, _)) if index + 1 < urls.len() => {
+                last_error = Some("模型接口未找到（404）".to_string());
+            }
+            Err(error) => {
+                let _ = tx.send(ModelEvent::Error(http_error_message(error)));
+                ctx.request_repaint();
+                return;
+            }
+        }
+    }
+    let _ = tx.send(ModelEvent::Error(
+        last_error.unwrap_or_else(|| "模型列表拉取失败".into()),
+    ));
+    ctx.request_repaint();
+}
+
+fn http_error_message(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(401 | 403, _) => "鉴权失败，请检查 API Key".into(),
+        ureq::Error::Status(404, _) => "模型接口未找到（404）".into(),
+        ureq::Error::Status(429, _) => "请求过于频繁（429），请稍后再试".into(),
+        ureq::Error::Status(code, _) => format!("服务返回错误 {code}"),
+        ureq::Error::Transport(_) => "网络超时或无法连接".into(),
+    }
+}
+
+/// 兼容 `{"data":[{"id":...}]}`、`{"models":[...]}` 与顶层数组三种返回。
+fn parse_model_list(raw: &str) -> Result<Vec<String>, String> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|_| "返回内容不是 JSON".to_string())?;
+    let entries = value
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("models").and_then(Value::as_array))
+        .or_else(|| value.as_array())
+        .ok_or_else(|| "响应缺少 data/models 数组".to_string())?;
+    let mut models = BTreeSet::new();
+    for entry in entries {
+        let id = match entry {
+            Value::String(id) => Some(id.as_str()),
+            Value::Object(_) => entry
+                .get("id")
+                .or_else(|| entry.get("name"))
+                .and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(id) = id {
+            let id = id.trim();
+            if !id.is_empty() {
+                models.insert(id.to_string());
+            }
+        }
+    }
+    if models.is_empty() {
+        return Err("未返回可用模型".into());
+    }
+    Ok(models.into_iter().collect())
 }
 
 fn stream_chat(
@@ -847,5 +1112,57 @@ mod tests {
         assert_eq!(back.base_url, config.base_url);
         assert!(back.api_key.is_empty());
         assert!(!back.auto_execute);
+    }
+
+    #[test]
+    fn 旧配置缺少缓存模型字段仍可加载() {
+        let config: AiConfig = serde_json::from_str(
+            r#"{"base_url":"https://example.com/v1","model":"m","api_key":"k"}"#,
+        )
+        .unwrap();
+        assert!(config.cached_models.is_empty());
+        assert!(!config.auto_execute);
+    }
+
+    #[test]
+    fn 模型地址智能拼接与_404_回退候选() {
+        assert_eq!(
+            model_urls("https://api.openai.com/v1/"),
+            vec!["https://api.openai.com/v1/models".to_string()]
+        );
+        assert_eq!(
+            model_urls("https://api.openai.com/v1beta/openai"),
+            vec!["https://api.openai.com/v1beta/openai/models".to_string()]
+        );
+        assert_eq!(
+            model_urls("https://api.openai.com"),
+            vec![
+                "https://api.openai.com/models".to_string(),
+                "https://api.openai.com/v1/models".to_string()
+            ]
+        );
+        assert_eq!(
+            model_urls("https://host/api/models"),
+            vec!["https://host/api/models".to_string()]
+        );
+        assert!(model_urls("   ").is_empty());
+    }
+
+    #[test]
+    fn 模型响应兼容_data_models_与顶层数组并去重排序() {
+        let data = parse_model_list(
+            r#"{"data":[{"id":"gpt-4o"},{"id":"gpt-3.5"},{"id":"gpt-4o"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            data,
+            vec!["gpt-3.5".to_string(), "gpt-4o".to_string()]
+        );
+        let models = parse_model_list(r#"{"models":["b","a"]}"#).unwrap();
+        assert_eq!(models, vec!["a".to_string(), "b".to_string()]);
+        let top = parse_model_list(r#"["x","x"]"#).unwrap();
+        assert_eq!(top, vec!["x".to_string()]);
+        assert!(parse_model_list("{}").is_err());
+        assert!(parse_model_list("not json").is_err());
     }
 }
